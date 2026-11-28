@@ -49,6 +49,12 @@ Targets are defined by JSON files shared with `freeocd-web` under
 matter of adding its JSON definition and listing it in `index.json` — see
 [Adding a new target](#adding-a-new-target).
 
+## Install a release
+
+Download the archive for your OS and CPU from [GitHub Releases](https://github.com/FreeOCD/freeocd-cli/releases).
+Check it against the release's `checksums-sha256.txt`, extract it, and run
+`freeocd --help`. Rust is only needed to build from source.
+
 ## Requirements
 
 - [Rust](https://rustup.rs) 1.87 or newer (2021 edition).
@@ -256,6 +262,10 @@ If publication left an unpublished draft for the tag, delete the draft even
 if it contains partial assets, keep the tag, and use **Re-run failed jobs**.
 If the Release is already published, do not change it or rerun publication.
 Verify the assets and checksums and release a new patch version if needed.
+
+## Security
+
+Report vulnerabilities privately using [SECURITY.md](SECURITY.md).
 
 ## License
 
