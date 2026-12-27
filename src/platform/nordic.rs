@@ -171,8 +171,15 @@ impl NordicHandler {
 
     fn pulse_reset(iface: &mut dyn DebugInterface, ap: u8) -> Result<()> {
         dap_arm::write_ap(iface, ap, CTRL_AP_RESET, 2).context("Failed to assert CTRL-AP reset")?;
+        iface
+            .flush()
+            .context("Failed to flush CTRL-AP reset assert")?;
         sleep(Duration::from_millis(10));
-        dap_arm::write_ap(iface, ap, CTRL_AP_RESET, 0).context("Failed to release CTRL-AP reset")
+        dap_arm::write_ap(iface, ap, CTRL_AP_RESET, 0)
+            .context("Failed to release CTRL-AP reset")?;
+        iface
+            .flush()
+            .context("Failed to flush CTRL-AP reset release")
     }
 
     fn flash_registers(&self) -> Result<(&str, u64, u32, u64)> {
@@ -465,8 +472,85 @@ mod tests {
             unreachable!()
         }
 
+        fn flush(&mut self) -> Result<()> {
+            unreachable!()
+        }
+
         fn memory(&mut self) -> Result<Box<dyn TargetMemory + '_>> {
             unreachable!()
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ResetTransfer {
+        Write(u32),
+        Flush,
+    }
+
+    #[derive(Default)]
+    struct ResetProbe {
+        transfers: Vec<ResetTransfer>,
+        fail_after_writing: Option<u32>,
+    }
+
+    impl DebugInterface for ResetProbe {
+        fn reinitialize(&mut self) -> Result<()> {
+            unreachable!()
+        }
+
+        fn read_raw_ap(&mut self, _: u8, _: u64) -> Result<u32> {
+            unreachable!()
+        }
+
+        fn write_raw_ap(&mut self, ap: u8, reg: u64, value: u32) -> Result<()> {
+            assert_eq!((ap, reg), (2, CTRL_AP_RESET));
+            self.transfers.push(ResetTransfer::Write(value));
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            let should_fail = self
+                .fail_after_writing
+                .is_some_and(|value| self.transfers.last() == Some(&ResetTransfer::Write(value)));
+            self.transfers.push(ResetTransfer::Flush);
+            ensure!(!should_fail, "probe disconnected while sending reset");
+            Ok(())
+        }
+
+        fn memory(&mut self) -> Result<Box<dyn TargetMemory + '_>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn reset_flushes_after_each_write() {
+        use ResetTransfer::{Flush, Write};
+        let mut probe = ResetProbe::default();
+
+        NordicHandler::pulse_reset(&mut probe, 2).unwrap();
+        assert_eq!(probe.transfers, [Write(2), Flush, Write(0), Flush]);
+    }
+
+    #[test]
+    fn reset_flush_failure_reports_the_phase_and_stops() {
+        use ResetTransfer::{Flush, Write};
+        let both_phases = [Write(2), Flush, Write(0), Flush];
+        for (value, phase, transfers) in [(2, "assert", 2), (0, "release", 4)] {
+            let mut probe = ResetProbe {
+                fail_after_writing: Some(value),
+                ..Default::default()
+            };
+
+            let err = NordicHandler::pulse_reset(&mut probe, 2).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Failed to flush CTRL-AP reset {phase}")
+            );
+            assert_eq!(
+                err.root_cause().to_string(),
+                "probe disconnected while sending reset"
+            );
+            assert_eq!(probe.transfers, both_phases[..transfers]);
         }
     }
 

@@ -29,6 +29,27 @@ fn help_lists_supported_commands() {
 }
 
 #[test]
+fn no_arguments_prints_help() {
+    let output = freeocd(&[]);
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Usage: freeocd"));
+}
+
+#[test]
+fn no_arguments_handles_closed_stdout_like_help() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_freeocd"))
+        .env("RUST_LOG", "off")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+}
+
+#[test]
 fn flash_requires_a_file_argument() {
     let output = freeocd(&["flash", "--target", TARGET]);
     assert_eq!(output.status.code(), Some(2));
