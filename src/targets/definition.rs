@@ -60,7 +60,19 @@ impl TargetConfig {
         self.capabilities.iter().any(|c| c == capability)
     }
 
-    pub fn validate_flash_range(&self, start: u64, size: u64) -> anyhow::Result<()> {
+    pub fn validate_flash_word_access(
+        &self,
+        start: u64,
+        firmware_size: usize,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            start.is_multiple_of(4),
+            "Firmware start address 0x{start:08X} must be word-aligned"
+        );
+        let size = (firmware_size as u64)
+            .div_ceil(4)
+            .checked_mul(4)
+            .context("Padded firmware size overflows")?;
         let flash = self
             .flash
             .as_ref()

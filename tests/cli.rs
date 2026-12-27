@@ -90,3 +90,50 @@ fn default_list_retains_the_text_output() {
     assert!(listing.contains("\nAvailable targets:\n"));
     assert!(listing.contains("  nordic/nrf54/nrf54l15 — nRF54L15 [recover, flash, verify, rtt]\n"));
 }
+
+#[test]
+fn speed_outside_cmsis_dap_clock_limits_is_a_usage_error() {
+    for speed in ["0", "4294968"] {
+        let output = freeocd(&["rtt", "--target", TARGET, "--speed", speed]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--speed <SPEED>"));
+    }
+    for speed in ["1", "4294967"] {
+        let output = freeocd(&[
+            "rtt", "--target", TARGET, "--speed", speed, "--probe", "invalid",
+        ]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid --probe selector"));
+    }
+}
+
+#[test]
+fn invalid_rtt_options_are_rejected_before_probe_selection_or_reset() {
+    for (args, code, expected) in [
+        (vec!["--poll-ms", "0"], 2, "--poll-ms <POLL_MS>"),
+        (
+            vec!["--scan-range", "0"],
+            1,
+            "RTT scan range must be greater than zero",
+        ),
+        (
+            vec!["--scan-addr", "0xFFFFFFFF", "--scan-range", "2"],
+            1,
+            "RTT scan range exceeds the 32-bit address space",
+        ),
+        (
+            vec!["--scan-addr", "0xFFFFFFFFFFFFFFFF", "--scan-range", "1"],
+            1,
+            "RTT scan range overflows",
+        ),
+    ] {
+        let mut command = vec!["rtt", "--target", TARGET, "--reset", "--probe", "invalid"];
+        command.extend(args);
+        let output = freeocd(&command);
+        assert_eq!(output.status.code(), Some(code));
+        assert!(output.stdout.is_empty());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+        assert!(!diagnostic.contains("Invalid --probe selector"));
+    }
+}

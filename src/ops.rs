@@ -155,10 +155,23 @@ pub fn run_recover(args: &TargetArgs) -> Result<()> {
 /// `verify`: read back flash and compare against a firmware file.
 pub fn run_verify(args: &VerifyArgs) -> Result<()> {
     let target = targets::load_target(&args.target)?;
-    ensure_capability(&target, "verify")?;
-    let firmware = read_firmware(&args.file)?;
-    let handler = platform::handler_for(&target)?;
-    let mut iface = dap::open_interface(&args.probe.to_options(), ProbeSelection::FirstAvailable)?;
+    verify_firmware(
+        &target,
+        || read_firmware(&args.file),
+        || dap::open_interface(&args.probe.to_options(), ProbeSelection::FirstAvailable),
+    )
+}
+
+fn verify_firmware(
+    target: &TargetConfig,
+    read: impl FnOnce() -> Result<Firmware>,
+    open: impl FnOnce() -> Result<Box<dyn DebugInterface>>,
+) -> Result<()> {
+    ensure_capability(target, "verify")?;
+    let firmware = read()?;
+    let handler = platform::handler_for(target)?;
+    handler.validate_verify(&firmware)?;
+    let mut iface = open()?;
 
     let outcome = run_with_bar("verify", |cb| handler.verify(iface.as_mut(), &firmware, cb))?;
     if !outcome.success {
@@ -184,16 +197,6 @@ pub fn run_reset(args: &TargetArgs) -> Result<()> {
 pub fn run_rtt(args: &RttArgs) -> Result<()> {
     let target = targets::load_target(&args.target)?;
     ensure_capability(&target, "rtt")?;
-    let mut iface = dap::open_interface(&args.probe.to_options(), ProbeSelection::FirstAvailable)?;
-
-    if args.reset {
-        let handler = platform::handler_for(&target)?;
-        handler.reset(iface.as_mut())?;
-        iface
-            .reinitialize()
-            .context("Reinitialize after RTT reset failed")?;
-    }
-
     let mut config = RttConfig::default();
     if let Some(addr) = args.scan_addr {
         config.scan_start = addr;
@@ -202,6 +205,17 @@ pub fn run_rtt(args: &RttArgs) -> Result<()> {
     }
     if let Some(range) = args.scan_range {
         config.scan_range = range;
+    }
+    config.validate()?;
+
+    let mut iface = dap::open_interface(&args.probe.to_options(), ProbeSelection::FirstAvailable)?;
+
+    if args.reset {
+        let handler = platform::handler_for(&target)?;
+        handler.reset(iface.as_mut())?;
+        iface
+            .reinitialize()
+            .context("Reinitialize after RTT reset failed")?;
     }
 
     let running = Arc::new(AtomicBool::new(true));
@@ -293,7 +307,11 @@ fn run_with_bar<T>(
 
     let mut cb = |p: f64| bar.set_position(p.round() as u64);
     let result = op(&mut cb);
-    bar.finish_and_clear();
+    if result.is_ok() {
+        bar.finish_and_clear();
+    } else {
+        bar.abandon();
+    }
     result
 }
 
@@ -347,6 +365,7 @@ mod tests {
     #[derive(Default)]
     struct DebugState {
         erases: usize,
+        erase_writes: usize,
         reconnects: usize,
         writes: Vec<u32>,
         flushes: usize,
@@ -354,6 +373,8 @@ mod tests {
 
     struct FakeDebug {
         state: Rc<RefCell<DebugState>>,
+        idr: Option<u32>,
+        read_back: u32,
         fail_reconnect: bool,
         fail_flush: bool,
     }
@@ -371,7 +392,7 @@ mod tests {
         fn read_raw_ap(&mut self, ap: u8, reg: u64) -> Result<u32> {
             assert_eq!(ap, 2);
             Ok(match reg {
-                0xFC => 0x3288_0000,
+                0xFC => self.idr.context("debug port disconnected")?,
                 0x08 | 0x0C => 1,
                 _ => panic!("unexpected AP read at {reg:#x}"),
             })
@@ -379,8 +400,12 @@ mod tests {
 
         fn write_raw_ap(&mut self, ap: u8, reg: u64, value: u32) -> Result<()> {
             assert_eq!(ap, 2);
-            if reg == 0x04 && value == 1 {
-                self.state.borrow_mut().erases += 1;
+            if reg == 0x04 {
+                let mut state = self.state.borrow_mut();
+                state.erase_writes += 1;
+                if value == 1 {
+                    state.erases += 1;
+                }
             }
             Ok(())
         }
@@ -401,12 +426,13 @@ mod tests {
             unreachable!()
         }
 
-        fn read_32(&mut self, addr: u64, _: &mut [u32]) -> Result<()> {
+        fn read_32(&mut self, addr: u64, words: &mut [u32]) -> Result<()> {
             assert_eq!(addr, 0);
             self.0.state.borrow_mut().flushes += 1;
             if self.0.fail_flush {
                 bail!("debug port disconnected");
             }
+            words.fill(self.0.read_back);
             Ok(())
         }
 
@@ -427,6 +453,56 @@ mod tests {
 
     fn firmware() -> Firmware {
         hex::parse_intel_hex(":03000000010203F7\n:00000001FF\n").unwrap()
+    }
+
+    #[test]
+    fn recovery_rejects_unidentified_ctrl_ap_before_any_erase_write() {
+        let target = targets::load_target(TARGET).unwrap();
+        let handler = platform::handler_for(&target).unwrap();
+        for (idr, expected_error) in [
+            (None, "Could not read CTRL-AP IDR before mass erase"),
+            (
+                Some(0x1234),
+                "Unexpected CTRL-AP IDR 0x00001234 (expected 0x32880000)",
+            ),
+        ] {
+            let state = Rc::new(RefCell::new(DebugState::default()));
+            let mut probe = FakeDebug {
+                state: state.clone(),
+                idr,
+                read_back: 0,
+                fail_reconnect: false,
+                fail_flush: false,
+            };
+            let error = handler.recover(&mut probe, &mut |_| {}).unwrap_err();
+            assert!(error.to_string().contains(expected_error));
+            assert_eq!(state.borrow().erase_writes, 0);
+        }
+    }
+
+    #[test]
+    fn flash_completes_progress_only_after_successful_read_back() {
+        let target = targets::load_target(TARGET).unwrap();
+        let handler = platform::handler_for(&target).unwrap();
+        for fail_flush in [false, true] {
+            let state = Rc::new(RefCell::new(DebugState::default()));
+            let mut probe = FakeDebug {
+                state: state.clone(),
+                idr: Some(0x3288_0000),
+                read_back: 0,
+                fail_reconnect: false,
+                fail_flush,
+            };
+            let mut completed = false;
+            let result = handler.flash(&mut probe, &firmware(), &mut |percent| {
+                if percent == 100.0 {
+                    assert_eq!(state.borrow().flushes, 1);
+                    completed = true;
+                }
+            });
+            assert_eq!(result.is_err(), fail_flush);
+            assert_eq!(completed, !fail_flush);
+        }
     }
 
     #[test]
@@ -463,6 +539,67 @@ mod tests {
         assert!(err.to_string().contains("Padded firmware range"));
     }
 
+    #[test]
+    fn invalid_verify_range_does_not_open_probe() {
+        let mut target = targets::load_target(TARGET).unwrap();
+        let open = || panic!("verify must validate the image before opening a probe");
+        let mut unaligned = firmware();
+        unaligned.start_address = 1;
+        let err = verify_firmware(&target, || Ok(unaligned), open).unwrap_err();
+        assert!(err.to_string().contains("must be word-aligned"));
+
+        let mut out_of_range = firmware();
+        out_of_range.start_address = target.flash.as_ref().unwrap().size;
+        let err = verify_firmware(&target, || Ok(out_of_range), open).unwrap_err();
+        assert!(err.to_string().contains("Padded firmware range"));
+
+        target.flash.as_mut().unwrap().size = 3;
+        let err = verify_firmware(&target, || Ok(firmware()), open).unwrap_err();
+        assert!(err.to_string().contains("Padded firmware range"));
+    }
+
+    #[test]
+    fn verify_compares_trailing_bytes_but_not_word_padding() {
+        let mut target = targets::load_target(TARGET).unwrap();
+        target.flash_controller = None;
+        target.ctrl_ap = None;
+        let word = 0xAB03_0201u32;
+        for len in 1..=3 {
+            let data = word.to_le_bytes()[..len].to_vec();
+            for mismatch in [false, true] {
+                let mut data = data.clone();
+                if mismatch {
+                    data[len - 1] ^= 0xFF;
+                }
+                let fw = Firmware {
+                    data,
+                    start_address: 0,
+                    size: len as u64,
+                };
+                let state = Rc::new(RefCell::new(DebugState::default()));
+                let result = verify_firmware(
+                    &target,
+                    || Ok(fw),
+                    || {
+                        Ok(Box::new(FakeDebug {
+                            state: state.clone(),
+                            idr: None,
+                            read_back: word,
+                            fail_reconnect: false,
+                            fail_flush: false,
+                        }))
+                    },
+                );
+                assert_eq!(state.borrow().flushes, 1);
+                if mismatch {
+                    assert!(result.unwrap_err().to_string().contains("1 byte mismatch"));
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
     fn flash_with_fake(fail_reconnect: bool, fail_flush: bool) -> (Result<()>, DebugState) {
         let target = targets::load_target(TARGET).unwrap();
         let state = Rc::new(RefCell::new(DebugState::default()));
@@ -473,6 +610,8 @@ mod tests {
             || {
                 Ok(Box::new(FakeDebug {
                     state: state.clone(),
+                    idr: Some(0x3288_0000),
+                    read_back: 0,
                     fail_reconnect,
                     fail_flush,
                 }))
