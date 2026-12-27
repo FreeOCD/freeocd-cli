@@ -13,7 +13,7 @@ pub mod probe_filters;
 
 use anyhow::{anyhow, Context, Result};
 use include_dir::{include_dir, Dir};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub use definition::TargetConfig;
 pub use probe_filters::ProbeFilter;
@@ -23,7 +23,7 @@ pub use probe_filters::ProbeFilter;
 static TARGET_ASSETS: Dir<'static> = include_dir!("$OUT_DIR/targets");
 
 /// Short metadata about a target, used by the `list` command.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TargetSummary {
     pub id: String,
     pub name: String,
@@ -64,7 +64,9 @@ pub fn load_index() -> Result<Vec<String>> {
 /// Load a single target definition by id (e.g. `"nordic/nrf54/nrf54l15"`).
 pub fn load_target(id: &str) -> Result<TargetConfig> {
     let path = format!("{id}.json");
-    let raw = read_asset(&path).with_context(|| format!("Unknown target: {id}"))?;
+    let raw = read_asset(&path).with_context(|| {
+        format!("Unknown target: {id}. Run `freeocd list` to see available targets")
+    })?;
     serde_json::from_str(&raw).with_context(|| format!("Failed to parse target definition: {id}"))
 }
 

@@ -26,6 +26,12 @@ pub struct ProbeOptions {
     pub speed_khz: Option<u32>,
 }
 
+#[derive(Clone, Copy)]
+pub enum ProbeSelection {
+    RequireExplicit,
+    FirstAvailable,
+}
+
 /// List all connected debug probes.
 pub fn list_probes() -> Vec<DebugProbeInfo> {
     Lister::new().list_all()
@@ -36,25 +42,12 @@ pub fn list_probes() -> Vec<DebugProbeInfo> {
 /// Uses [`DefaultArmSequence`], which brings up the debug port without needing
 /// a chip-specific target definition. This is sufficient to reach the Nordic
 /// CTRL-AP (for recovery) and the MEM-AP (for flashing / RTT).
-pub fn open_interface(opts: &ProbeOptions) -> Result<Box<dyn DebugInterface>> {
+pub fn open_interface(
+    opts: &ProbeOptions,
+    selection: ProbeSelection,
+) -> Result<Box<dyn DebugInterface>> {
     let lister = Lister::new();
-
-    let selector: DebugProbeSelector = match &opts.selector {
-        Some(s) => s
-            .parse()
-            .with_context(|| format!("Invalid --probe selector: {s}"))?,
-        None => {
-            let probes = lister.list_all();
-            match probes.len() {
-                0 => bail!("No debug probes found. Connect a CMSIS-DAP probe and try again."),
-                1 => {}
-                n => tracing::warn!("{n} probes found; using the first. Use --probe to choose."),
-            }
-            selector_string(&probes[0])
-                .parse()
-                .expect("a selector built from DebugProbeInfo is always valid")
-        }
-    };
+    let selector = select_probe(opts.selector.as_deref(), selection, || lister.list_all())?;
 
     let mut probe = lister
         .open(selector)
@@ -82,11 +75,91 @@ pub fn open_interface(opts: &ProbeOptions) -> Result<Box<dyn DebugInterface>> {
     Ok(Box::new(ProbeInterface(interface)))
 }
 
+fn select_probe(
+    explicit: Option<&str>,
+    selection: ProbeSelection,
+    list: impl FnOnce() -> Vec<DebugProbeInfo>,
+) -> Result<DebugProbeSelector> {
+    if let Some(selector) = explicit {
+        return selector
+            .parse()
+            .with_context(|| format!("Invalid --probe selector: {selector}"));
+    }
+    let probes = list();
+    match probes.len() {
+        0 => bail!("No debug probes found. Connect a CMSIS-DAP probe and try again."),
+        1 => {}
+        n if matches!(selection, ProbeSelection::RequireExplicit) => {
+            bail!("{n} probes found; specify --probe to choose one. Run `freeocd list` to see connected probes.");
+        }
+        n => tracing::warn!("{n} probes found; using the first. Use --probe to choose."),
+    }
+    selector_string(&probes[0])
+        .parse()
+        .context("Invalid selector for the detected probe")
+}
+
 /// Build a probe-rs selector string (`vid:pid` or `vid:pid:serial`, hex) from
 /// probe info.
 fn selector_string(info: &DebugProbeInfo) -> String {
     match &info.serial_number {
         Some(serial) => format!("{:04x}:{:04x}:{}", info.vendor_id, info.product_id, serial),
         None => format!("{:04x}:{:04x}", info.vendor_id, info.product_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use probe_rs::probe::cmsisdap::CmsisDapFactory;
+
+    fn probes(count: usize) -> Vec<DebugProbeInfo> {
+        (0..count)
+            .map(|i| {
+                DebugProbeInfo::new(
+                    "test probe",
+                    0x1234,
+                    0x5678,
+                    Some(i.to_string()),
+                    &CmsisDapFactory,
+                    None,
+                    false,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn destructive_selection_requires_an_explicit_probe_only_when_multiple_exist() {
+        let policy = ProbeSelection::RequireExplicit;
+        assert!(select_probe(None, policy, || probes(0))
+            .unwrap_err()
+            .to_string()
+            .contains("No debug probes found"));
+        assert_eq!(
+            select_probe(None, policy, || probes(1))
+                .unwrap()
+                .serial_number
+                .as_deref(),
+            Some("0")
+        );
+        assert!(select_probe(None, policy, || probes(2))
+            .unwrap_err()
+            .to_string()
+            .contains("specify --probe"));
+        assert_eq!(
+            select_probe(Some("1234:5678:1"), policy, || probes(2))
+                .unwrap()
+                .serial_number
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            select_probe(None, ProbeSelection::FirstAvailable, || probes(2))
+                .unwrap()
+                .serial_number
+                .as_deref(),
+            Some("0")
+        );
     }
 }
