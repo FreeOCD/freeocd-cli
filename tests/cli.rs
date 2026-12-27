@@ -92,6 +92,24 @@ fn default_list_retains_the_text_output() {
 }
 
 #[test]
+fn list_reports_broken_stdout_without_panicking_in_either_format() {
+    for format in ["text", "json"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_freeocd"))
+            .args(["list", "--format", format])
+            .env("RUST_LOG", "off")
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.starts_with("Error: "), "{error}");
+        assert!(!error.contains("panicked"), "{error}");
+    }
+}
+
+#[test]
 fn speed_outside_cmsis_dap_clock_limits_is_a_usage_error() {
     for speed in ["0", "4294968"] {
         let output = freeocd(&["rtt", "--target", TARGET, "--speed", speed]);

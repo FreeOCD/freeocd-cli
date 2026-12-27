@@ -18,13 +18,6 @@ use crate::targets::TargetConfig;
 /// Progress callback reporting completion as a percentage in `0.0..=100.0`.
 pub type ProgressFn<'a> = dyn FnMut(f64) + 'a;
 
-/// Result of a verify operation.
-#[derive(Debug, Clone, Copy)]
-pub struct VerifyOutcome {
-    pub success: bool,
-    pub mismatches: usize,
-}
-
 /// Contract implemented by every platform handler.
 pub trait PlatformHandler {
     fn validate_flash(&self, firmware: &Firmware) -> Result<()>;
@@ -48,7 +41,7 @@ pub trait PlatformHandler {
         iface: &mut dyn DebugInterface,
         firmware: &Firmware,
         progress: &mut ProgressFn,
-    ) -> Result<VerifyOutcome>;
+    ) -> Result<()>;
 
     /// Reset the target device.
     fn reset(&self, iface: &mut dyn DebugInterface) -> Result<()>;

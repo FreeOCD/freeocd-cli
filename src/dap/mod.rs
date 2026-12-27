@@ -86,20 +86,18 @@ fn select_probe(
         let selector: DebugProbeSelector = raw
             .parse()
             .with_context(|| format!("Invalid --probe selector: {raw}"))?;
-        if matches!(selection, ProbeSelection::RequireExplicit) {
-            let probes = list();
-            let matching: Vec<_> = probes
+        let probes = list();
+        let matching: Vec<_> = probes
+            .iter()
+            .filter(|probe| selector.matches_probe(probe))
+            .collect();
+        if matching.len() > 1 {
+            let names = matching
                 .iter()
-                .filter(|probe| selector.matches_probe(probe))
-                .collect();
-            if matching.len() > 1 {
-                let names = matching
-                    .iter()
-                    .map(|probe| format!("  {probe}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                bail!("--probe selector '{raw}' matches multiple probes. Disambiguate with --probe VID:PID:SERIAL.\nMatching probes:\n{names}");
-            }
+                .map(|probe| format!("  {probe}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!("--probe selector '{raw}' matches multiple probes. Disambiguate with --probe VID:PID:SERIAL.\nMatching probes:\n{names}");
         }
         return Ok(selector);
     }
@@ -182,17 +180,21 @@ mod tests {
     }
 
     #[test]
-    fn destructive_selection_rejects_an_ambiguous_vid_pid() {
-        let policy = ProbeSelection::RequireExplicit;
-        let error = select_probe(Some("1234:5678"), policy, || probes(2))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("matches multiple probes"));
-        assert!(error.contains("VID:PID:SERIAL"));
-        assert!(error.contains("test probe -- 1234:5678:0"));
-        assert!(error.contains("test probe -- 1234:5678:1"));
+    fn either_policy_rejects_an_ambiguous_vid_pid() {
+        for policy in [
+            ProbeSelection::RequireExplicit,
+            ProbeSelection::FirstAvailable,
+        ] {
+            let error = select_probe(Some("1234:5678"), policy, || probes(2))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("matches multiple probes"));
+            assert!(error.contains("VID:PID:SERIAL"));
+            assert!(error.contains("test probe -- 1234:5678:0"));
+            assert!(error.contains("test probe -- 1234:5678:1"));
 
-        let selector = select_probe(Some("1234:5678:1"), policy, || probes(2)).unwrap();
-        assert_eq!(selector.serial_number.as_deref(), Some("1"));
+            let selector = select_probe(Some("1234:5678:1"), policy, || probes(2)).unwrap();
+            assert_eq!(selector.serial_number.as_deref(), Some("1"));
+        }
     }
 }

@@ -56,11 +56,11 @@ pub enum ListFormat {
 #[derive(Args, Debug, Clone)]
 pub struct ProbeArgs {
     /// Probe selector "VID:PID" or "VID:PID:Serial" (hex).
-    /// Required for flash and recover when multiple probes are connected.
+    /// Required for flash, recover, reset, and rtt --reset with multiple probes.
     #[arg(long)]
     pub probe: Option<String>,
 
-    /// SWD clock speed in kHz.
+    /// Requested SWD clock speed in kHz (1–4294967).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_SWD_SPEED_KHZ)))]
     pub speed: Option<u32>,
 }

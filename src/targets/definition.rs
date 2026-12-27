@@ -85,6 +85,10 @@ impl TargetConfig {
             .checked_add(flash.size)
             .context("Target flash range overflows")?;
         ensure!(
+            flash_end <= 1u64 << 32,
+            "Target flash range exceeds the 32-bit address space"
+        );
+        ensure!(
             size > 0 && start >= flash.address && end <= flash_end,
             "Padded firmware range 0x{start:08X}..0x{end:08X} is outside target '{}' flash (0x{:08X}..0x{flash_end:08X})",
             self.id,
@@ -242,6 +246,36 @@ fn parse_int_str(s: &str) -> Result<u64, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn validates_target_flash_geometry() {
+        let mut target = crate::targets::load_target("nordic/nrf54/nrf54l15").unwrap();
+        target.validate_flash_word_access(0, 1).unwrap();
+        let flash = target.flash.as_mut().unwrap();
+        flash.size = 0;
+        assert!(target.validate_flash_word_access(0, 1).is_err());
+
+        let flash = target.flash.as_mut().unwrap();
+        flash.address = u64::MAX - 3;
+        flash.size = 8;
+        assert!(target
+            .validate_flash_word_access(0, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("Target flash range overflows"));
+
+        let flash = target.flash.as_mut().unwrap();
+        flash.address = u64::from(u32::MAX) - 3;
+        flash.size = 4;
+        target
+            .validate_flash_word_access(u64::from(u32::MAX) - 3, 1)
+            .unwrap();
+        target.flash.as_mut().unwrap().size = 8;
+        assert!(target
+            .validate_flash_word_access(u64::from(u32::MAX) - 3, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("32-bit address space"));
+    }
     /// A full nRF54L15 definition deserializes, decoding hex-string fields into
     /// integers across the nested CTRL-AP / flash-controller / SRAM blocks.
     #[test]
