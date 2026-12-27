@@ -520,6 +520,10 @@ mod tests {
         fn memory(&mut self) -> Result<Box<dyn TargetMemory + '_>> {
             Ok(Box::new(FakeMemory(self)))
         }
+
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
     }
 
     struct FakeMemory<'a>(&'a FakeDebug);

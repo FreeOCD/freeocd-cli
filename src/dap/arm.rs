@@ -18,6 +18,7 @@ pub trait DebugInterface {
     fn reinitialize(&mut self) -> Result<()>;
     fn read_raw_ap(&mut self, ap: u8, reg: u64) -> Result<u32>;
     fn write_raw_ap(&mut self, ap: u8, reg: u64, value: u32) -> Result<()>;
+    fn flush(&mut self) -> Result<()>;
     fn memory(&mut self) -> Result<Box<dyn TargetMemory + '_>>;
 }
 
@@ -45,6 +46,10 @@ impl DebugInterface for ProbeInterface {
     fn write_raw_ap(&mut self, ap: u8, reg: u64, value: u32) -> Result<()> {
         let addr = FullyQualifiedApAddress::v1_with_default_dp(ap);
         Ok(self.0.write_raw_ap_register(&addr, reg, value)?)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(self.0.flush()?)
     }
 
     fn memory(&mut self) -> Result<Box<dyn TargetMemory + '_>> {

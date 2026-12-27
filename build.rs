@@ -25,11 +25,12 @@ fn main() {
         .join("targets");
     let dst = out_dir.join("targets");
 
-    if !src.is_dir() {
+    let index = src.join("index.json");
+    if !index.is_file() {
         panic!(
             "Target definitions not found at {}. The freeocd-web submodule is \
              probably not checked out; run: git submodule update --init --recursive",
-            src.display()
+            index.display()
         );
     }
 

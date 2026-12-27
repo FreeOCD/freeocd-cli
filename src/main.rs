@@ -16,6 +16,8 @@ mod ops;
 mod platform;
 mod targets;
 
+use std::io::{self, Write};
+
 use clap::{CommandFactory, Parser};
 
 use crate::cli::{Cli, Command};
@@ -26,26 +28,30 @@ fn main() {
     let cli = Cli::parse();
     logging::init(cli.verbose);
 
-    // No subcommand: print help to stdout and exit successfully.
-    let Some(command) = &cli.command else {
-        Cli::command()
-            .print_help()
-            .expect("failed to write help to stdout");
-        println!();
-        return;
-    };
-
-    let result = match command {
-        Command::List(args) => ops::run_list(args),
-        Command::Flash(args) => ops::run_flash(args),
-        Command::Recover(args) => ops::run_recover(args),
-        Command::Verify(args) => ops::run_verify(args),
-        Command::Reset(args) => ops::run_reset(args),
-        Command::Rtt(args) => ops::run_rtt(args),
+    let result = match &cli.command {
+        Some(Command::List(args)) => ops::run_list(args),
+        Some(Command::Flash(args)) => ops::run_flash(args),
+        Some(Command::Recover(args)) => ops::run_recover(args),
+        Some(Command::Verify(args)) => ops::run_verify(args),
+        Some(Command::Reset(args)) => ops::run_reset(args),
+        Some(Command::Rtt(args)) => ops::run_rtt(args),
+        None => write_default_help().map_err(Into::into),
     };
 
     if let Err(err) = result {
         eprintln!("Error: {err:#}");
         std::process::exit(1);
+    }
+}
+
+fn write_default_help() -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    let result = Cli::command()
+        .write_help(&mut stdout)
+        .and_then(|()| writeln!(stdout))
+        .and_then(|()| stdout.flush());
+    match result {
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
     }
 }
