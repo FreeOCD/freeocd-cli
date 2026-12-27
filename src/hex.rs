@@ -55,8 +55,13 @@ pub fn parse_intel_hex(hex: &str) -> Result<Firmware> {
     })
 }
 
+enum AddressBase {
+    Linear(u64),
+    Segment(u64),
+}
+
 fn visit_data_records(hex: &str, mut visit: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
-    let mut extended_address = 0;
+    let mut base = AddressBase::Linear(0);
     let mut lines = hex.lines();
 
     while let Some(line) = lines.next() {
@@ -67,21 +72,31 @@ fn visit_data_records(hex: &str, mut visit: impl FnMut(u64, &[u8]) -> Result<()>
             .parse::<Record>()
             .context("Failed to parse Intel HEX record")?;
         match record {
-            Record::Data { offset, value } if !value.is_empty() => {
-                let start = extended_address + u64::from(offset);
-                ensure!(
-                    start + value.len() as u64 <= ADDRESS_LIMIT,
-                    "HEX data exceeds the 32-bit address space"
-                );
-                visit(start, &value)?;
-            }
+            Record::Data { offset, value } if !value.is_empty() => match base {
+                AddressBase::Linear(base) => {
+                    let start = base + u64::from(offset);
+                    ensure!(
+                        start + value.len() as u64 <= ADDRESS_LIMIT,
+                        "HEX data exceeds the 32-bit address space"
+                    );
+                    visit(start, &value)?;
+                }
+                AddressBase::Segment(base) => {
+                    let before_wrap = (usize::from(u16::MAX - offset) + 1).min(value.len());
+                    let (head, tail) = value.split_at(before_wrap);
+                    visit(base + u64::from(offset), head)?;
+                    if !tail.is_empty() {
+                        visit(base, tail)?;
+                    }
+                }
+            },
             // Extended Segment Address: segment base, shifted left by 4.
             Record::ExtendedSegmentAddress(segment) => {
-                extended_address = u64::from(segment) << 4;
+                base = AddressBase::Segment(u64::from(segment) << 4);
             }
             // Extended Linear Address: upper 16 bits of a 32-bit address.
             Record::ExtendedLinearAddress(high) => {
-                extended_address = u64::from(high) << 16;
+                base = AddressBase::Linear(u64::from(high) << 16);
             }
             Record::EndOfFile => {
                 ensure!(
@@ -176,6 +191,28 @@ mod tests {
         assert_eq!(image.data, [0xAA]);
         let error = parse_intel_hex(":02000004FFFFFC\n:02FFFF00AABB9B\n:00000001FF\n").unwrap_err();
         assert!(error.to_string().contains("32-bit address space"));
+    }
+
+    #[test]
+    fn segment_data_wraps_at_the_end_of_the_64_kib_offset_range() {
+        let image =
+            parse_intel_hex(":020000020010EC\n:06FFFC001122334455669A\n:00000001FF\n").unwrap();
+        assert_eq!(image.start_address, 0x100);
+        assert_eq!(image.size, 0x10000);
+        assert_eq!(&image.data[..2], &[0x55, 0x66]);
+        assert!(image.data[2..0xFFFC].iter().all(|&byte| byte == 0xFF));
+        assert_eq!(&image.data[0xFFFC..], &[0x11, 0x22, 0x33, 0x44]);
+    }
+
+    #[test]
+    fn linear_data_remains_contiguous_across_a_64_kib_boundary() {
+        let image = parse_intel_hex(
+            ":020000020010EC\n:020000040001F9\n:06FFFC001122334455669A\n:00000001FF\n",
+        )
+        .unwrap();
+        assert_eq!(image.start_address, 0x1FFFC);
+        assert_eq!(image.size, 6);
+        assert_eq!(image.data, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
     }
 
     #[test]

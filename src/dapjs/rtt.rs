@@ -219,8 +219,13 @@ impl Rtt {
         )
     }
 
-    /// Read a bounded chunk of pending bytes from an up-buffer (target -> host).
-    pub fn read_up(&self, mem: &mut dyn TargetMemory, channel: usize) -> Result<Vec<u8>> {
+    /// Deliver a bounded up-buffer chunk; a cancelled sink returns false without acknowledging it.
+    pub fn read_up(
+        &self,
+        mem: &mut dyn TargetMemory,
+        channel: usize,
+        deliver: impl FnOnce(Vec<u8>) -> Result<bool>,
+    ) -> Result<usize> {
         let Some(buf) = self.up.get(channel) else {
             bail!("RTT up-buffer {channel} does not exist");
         };
@@ -240,7 +245,7 @@ impl Rtt {
         };
         let count = pending.min(MAX_POLL_READ);
         if count == 0 {
-            return Ok(Vec::new());
+            return Ok(0);
         }
         let buffer_ptr = u64::from(buf.buffer_ptr);
         let tail = count.min(buf.size - read_off);
@@ -255,8 +260,13 @@ impl Rtt {
         } else {
             read_off + tail
         };
+        if !deliver(data)? {
+            return Ok(0);
+        }
         mem.write_word_32(buf.descriptor_addr + 16, next_read_off)?;
-        Ok(data)
+        mem.flush()
+            .context("Failed to flush RTT up-buffer read offset")?;
+        Ok(count as usize)
     }
 
     /// Write bytes to a down-buffer (host -> target).
@@ -294,6 +304,8 @@ impl Rtt {
         }
         let next_write_off = (u64::from(write_off) + count as u64) % u64::from(buf.size);
         mem.write_word_32(buf.descriptor_addr + 12, next_write_off as u32)?;
+        mem.flush()
+            .context("Failed to flush RTT down-buffer write offset")?;
         Ok(count)
     }
 
@@ -438,6 +450,20 @@ mod tests {
         read_off: u32,
         contents: Vec<u8>,
         fail_reads: bool,
+        defer_word_writes: bool,
+        queued_word: Option<(u64, u32)>,
+        fail_flush: bool,
+    }
+
+    impl TestMemory {
+        fn write_word_now(&mut self, addr: u64, value: u32) -> Result<()> {
+            if !self.contents.is_empty() {
+                return self.write_8(addr, &value.to_le_bytes());
+            }
+            assert_eq!(addr, 16);
+            self.read_off = value;
+            Ok(())
+        }
     }
 
     impl TargetMemory for TestMemory {
@@ -480,13 +506,30 @@ mod tests {
         }
 
         fn write_word_32(&mut self, addr: u64, value: u32) -> Result<()> {
-            if !self.contents.is_empty() {
-                return self.write_8(addr, &value.to_le_bytes());
+            if self.defer_word_writes {
+                assert!(self.queued_word.replace((addr, value)).is_none());
+                Ok(())
+            } else {
+                self.write_word_now(addr, value)
             }
-            assert_eq!(addr, 16);
-            self.read_off = value;
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            ensure!(!self.fail_flush, "probe disconnected");
+            if let Some((addr, value)) = self.queued_word.take() {
+                self.write_word_now(addr, value)?;
+            }
             Ok(())
         }
+    }
+
+    fn collect_up(rtt: &Rtt, mem: &mut TestMemory) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        rtt.read_up(mem, 0, |chunk| {
+            data = chunk;
+            Ok(true)
+        })?;
+        Ok(data)
     }
 
     #[test]
@@ -535,7 +578,7 @@ mod tests {
             read_off: 16,
             ..Default::default()
         };
-        assert!(rtt.read_up(&mut mem, 0).is_err());
+        assert!(collect_up(&rtt, &mut mem).is_err());
         assert!(rtt.write_down(&mut mem, 0, b"x").is_err());
         assert!(mem.reads.is_empty());
     }
@@ -561,7 +604,7 @@ mod tests {
         mem.write_8(96, b"log").unwrap();
         let rtt = Rtt::attach(&mut mem, &config, || false).unwrap().unwrap();
         assert_eq!(rtt.channel_zero_availability(), (true, false));
-        assert_eq!(rtt.read_up(&mut mem, 0).unwrap(), b"log");
+        assert_eq!(collect_up(&rtt, &mut mem).unwrap(), b"log");
         assert_eq!(mem.read_word_32(40).unwrap(), 3);
         assert!(rtt
             .write_down(&mut mem, 0, b"x")
@@ -681,7 +724,7 @@ mod tests {
                 .contains("Invalid RTT ring offsets"));
 
             let rtt = Rtt::attach(&mut mem, &config, || false).unwrap().unwrap();
-            assert_eq!(rtt.read_up(&mut mem, 0).unwrap(), b"log");
+            assert_eq!(collect_up(&rtt, &mut mem).unwrap(), b"log");
         }
     }
 
@@ -717,7 +760,7 @@ mod tests {
             "RTT control block address must be 4-byte aligned"
         );
         let rtt = Rtt::attach(&mut mem, &config, || false).unwrap().unwrap();
-        assert_eq!(rtt.read_up(&mut mem, 0).unwrap(), b"log");
+        assert_eq!(collect_up(&rtt, &mut mem).unwrap(), b"log");
     }
 
     #[test]
@@ -732,14 +775,54 @@ mod tests {
             down: vec![],
         };
         let mut mem = TestMemory::default();
-        assert!(rtt.read_up(&mut mem, 0).unwrap().is_empty());
+        assert_eq!(rtt.read_up(&mut mem, 0, |_| unreachable!()).unwrap(), 0);
         assert!(mem.reads.is_empty());
         mem.read_off = 9000;
         mem.write_off = 5000;
-        let data = rtt.read_up(&mut mem, 0).unwrap();
+        mem.defer_word_writes = true;
+        let data = collect_up(&rtt, &mut mem).unwrap();
         assert_eq!(data.len(), MAX_POLL_READ as usize);
         assert_eq!(mem.reads, [(0x1000 + 9000, 1000), (0x1000, 3096)]);
         assert_eq!(mem.read_off, 3096);
+    }
+
+    #[test]
+    fn down_write_reports_success_only_once_the_offset_is_flushed() {
+        let rtt = Rtt {
+            up: vec![],
+            down: vec![RttBuffer {
+                descriptor_addr: 0,
+                buffer_ptr: 64,
+                size: 8,
+            }],
+        };
+        for fail_flush in [false, true] {
+            let mut mem = TestMemory {
+                contents: vec![0; 72],
+                defer_word_writes: true,
+                fail_flush,
+                ..Default::default()
+            };
+
+            assert_eq!(rtt.write_down(&mut mem, 0, b"").unwrap(), 0);
+            assert!(mem.queued_word.is_none());
+            let result = rtt.write_down(&mut mem, 0, b"x");
+            if fail_flush {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "Failed to flush RTT down-buffer write offset"
+                );
+                assert_eq!(error.root_cause().to_string(), "probe disconnected");
+                assert_eq!(mem.contents[12], 0);
+                assert_eq!(mem.queued_word, Some((12, 1)));
+            } else {
+                assert_eq!(result.unwrap(), 1);
+                assert_eq!(mem.contents[12], 1);
+                assert!(mem.queued_word.is_none());
+            }
+            assert_eq!(mem.contents[64], b'x');
+        }
     }
 
     /// `find_subslice` locates a present needle and returns `None` when absent.

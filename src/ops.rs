@@ -4,7 +4,7 @@
 //! Operation orchestration: ties together targets, probe access, platform
 //! handlers and RTT for each CLI subcommand.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -263,19 +263,19 @@ pub fn run_rtt(args: &RttArgs) -> Result<()> {
         });
     }
 
-    let mut stdout = std::io::stdout();
+    let output = up_active
+        .then(|| RttOutput::spawn(io::stdout()))
+        .transpose()
+        .context("Failed to start RTT output thread")?;
     let poll = Duration::from_millis(args.poll_ms);
     let mut pending = PendingRttInput::default();
     while !cancelled() {
-        let mut more_output = false;
-        if up_active {
-            let data = rtt.read_up(mem.as_mut(), 0)?;
-            more_output = data.len() == MAX_POLL_READ as usize;
-            if !data.is_empty() {
-                stdout.write_all(&data)?;
-                stdout.flush()?;
-            }
-        }
+        let more_output = if let Some(output) = &output {
+            rtt.read_up(mem.as_mut(), 0, |data| output.write(data, cancelled))?
+                == MAX_POLL_READ as usize
+        } else {
+            false
+        };
         if down_active {
             pending.flush(&rx, &rtt, mem.as_mut(), cancelled)?;
         }
@@ -286,6 +286,47 @@ pub fn run_rtt(args: &RttArgs) -> Result<()> {
 
     tracing::info!("RTT terminal closed");
     Ok(())
+}
+
+struct RttOutput {
+    chunks: mpsc::SyncSender<Vec<u8>>,
+    outcomes: mpsc::Receiver<io::Result<()>>,
+}
+
+impl RttOutput {
+    fn spawn(mut sink: impl Write + Send + 'static) -> io::Result<Self> {
+        let (chunks, pending) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (completed, outcomes) = mpsc::channel();
+        thread::Builder::new().spawn(move || {
+            while let Ok(data) = pending.recv() {
+                let result = sink.write_all(&data).and_then(|()| sink.flush());
+                if completed.send(result).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self { chunks, outcomes })
+    }
+
+    fn write(&self, data: Vec<u8>, cancelled: impl Fn() -> bool) -> Result<bool> {
+        if cancelled() {
+            return Ok(false);
+        }
+        self.chunks
+            .send(data)
+            .context("RTT output thread stopped")?;
+        loop {
+            match self.outcomes.recv_timeout(Duration::from_millis(25)) {
+                Ok(result) => {
+                    result?;
+                    return Ok(true);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if cancelled() => return Ok(false),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(err) => return Err(err).context("RTT output thread stopped"),
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -422,6 +463,101 @@ mod tests {
         fn write_word_32(&mut self, addr: u64, word: u32) -> Result<()> {
             self.write_8(addr, &word.to_le_bytes())
         }
+
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn up_ring() -> (RttMemory, Rtt) {
+        let mut mem = RttMemory([0; 128]);
+        mem.0[..10].copy_from_slice(b"SEGGER RTT");
+        mem.0[64..67].copy_from_slice(b"log");
+        for (addr, word) in [(16, 1), (28, 64), (32, 16), (36, 3)] {
+            mem.write_word_32(addr, word).unwrap();
+        }
+        let rtt = Rtt::attach(
+            &mut mem,
+            &RttConfig {
+                scan_start: 0,
+                scan_range: 48,
+                ..Default::default()
+            },
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+        (mem, rtt)
+    }
+
+    #[test]
+    fn rtt_closed_stdout_leaves_the_read_offset_unchanged() {
+        for buffered in [false, true] {
+            let (mut mem, rtt) = up_ring();
+            let (reader, writer) = io::pipe().unwrap();
+            drop(reader);
+            let sink: Box<dyn Write + Send> = if buffered {
+                Box::new(io::BufWriter::new(writer))
+            } else {
+                Box::new(writer)
+            };
+            let output = RttOutput::spawn(sink).unwrap();
+            let error = rtt
+                .read_up(&mut mem, 0, |data| output.write(data, || false))
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            assert_eq!(mem.read_word_32(40).unwrap(), 0);
+        }
+    }
+
+    struct BlockedOutput {
+        started: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl Write for BlockedOutput {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            assert_eq!(data, b"log");
+            self.started.send(()).unwrap();
+            self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rtt_cancels_while_stdout_is_blocked_without_acknowledging_the_chunk() {
+        let (started, entered_write) = mpsc::channel();
+        let (release, unblock) = mpsc::channel();
+        let (exited, completion) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        let poller = thread::spawn(move || {
+            let (mut mem, rtt) = up_ring();
+            let output = RttOutput::spawn(BlockedOutput {
+                started,
+                release: unblock,
+            })
+            .unwrap();
+            let count = rtt
+                .read_up(&mut mem, 0, |data| {
+                    output.write(data, || worker_cancelled.load(Ordering::SeqCst))
+                })
+                .unwrap();
+            exited.send((count, mem.read_word_32(40).unwrap())).unwrap();
+        });
+        entered_write.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancelled.store(true, Ordering::SeqCst);
+        let result = completion.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        poller.join().unwrap();
+        assert_eq!(result.unwrap(), (0, 0));
     }
 
     #[test]
@@ -564,6 +700,10 @@ mod tests {
 
         fn write_word_32(&mut self, _: u64, _: u32) -> Result<()> {
             Ok(())
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            unreachable!()
         }
     }
 
