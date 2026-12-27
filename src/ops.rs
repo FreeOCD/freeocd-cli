@@ -8,23 +8,55 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
+use serde::Serialize;
 
-use crate::cli::{FlashArgs, RttArgs, TargetArgs, VerifyArgs};
-use crate::dap::{self, arm as dap_arm};
-use crate::dapjs::rtt::{Rtt, RttConfig};
+use crate::cli::{FlashArgs, ListArgs, ListFormat, RttArgs, TargetArgs, VerifyArgs};
+use crate::dap::{self, arm::DebugInterface, ProbeSelection};
+use crate::dapjs::rtt::{Rtt, RttConfig, MAX_POLL_READ};
 use crate::hex::{self, Firmware};
 use crate::platform;
 use crate::targets::{self, TargetConfig};
 
-/// `list`: show connected probes and available targets.
-pub fn run_list() -> Result<()> {
-    let filters = targets::load_probe_filters();
-    let probes = dap::list_probes();
+const MAX_HEX_FILE_SIZE: u64 = 64 * 1024 * 1024;
+const RTT_INPUT_QUEUE_CAPACITY: usize = 8;
 
+/// `list`: show connected probes and available targets.
+pub fn run_list(args: &ListArgs) -> Result<()> {
+    let probes = dap::list_probes();
+    if matches!(args.format, ListFormat::Json) {
+        #[derive(Serialize)]
+        struct ListedProbe<'a> {
+            identifier: &'a str,
+            vendor_id: u16,
+            product_id: u16,
+            serial_number: Option<&'a str>,
+        }
+
+        let probes: Vec<_> = probes
+            .iter()
+            .map(|p| ListedProbe {
+                identifier: &p.identifier,
+                vendor_id: p.vendor_id,
+                product_id: p.product_id,
+                serial_number: p.serial_number.as_deref(),
+            })
+            .collect();
+        let targets = targets::list_targets()?;
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer(
+            &mut stdout,
+            &serde_json::json!({ "probes": probes, "targets": targets }),
+        )?;
+        writeln!(stdout)?;
+        return Ok(());
+    }
+
+    let filters = targets::load_probe_filters();
     println!("Connected probes:");
     if probes.is_empty() {
         println!("  (none found)");
@@ -60,19 +92,39 @@ pub fn run_list() -> Result<()> {
 /// `flash`: recover, flash, optionally verify, then reset.
 pub fn run_flash(args: &FlashArgs) -> Result<()> {
     let target = targets::load_target(&args.target)?;
-    ensure_capability(&target, "flash")?;
-    let firmware = read_firmware(&args.file)?;
-    let handler = platform::handler_for(&target)?;
-    let mut iface = dap::open_interface(&args.probe.to_options())?;
+    flash_firmware(
+        &target,
+        args.verify,
+        || read_firmware(&args.file),
+        || dap::open_interface(&args.probe.to_options(), ProbeSelection::RequireExplicit),
+    )
+}
+
+fn flash_firmware(
+    target: &TargetConfig,
+    verify: bool,
+    read: impl FnOnce() -> Result<Firmware>,
+    open: impl FnOnce() -> Result<Box<dyn DebugInterface>>,
+) -> Result<()> {
+    ensure_capability(target, "flash")?;
+    ensure_capability(target, "recover")?;
+    if verify {
+        ensure_capability(target, "verify")?;
+    }
+    let firmware = read()?;
+    let handler = platform::handler_for(target)?;
+    handler.validate_flash(&firmware)?;
+    let mut iface = open()?;
 
     run_with_bar("recover", |cb| handler.recover(iface.as_mut(), cb))?;
     // Re-establish the debug port after the reset triggered by recovery.
-    iface.reinitialize().ok();
+    iface
+        .reinitialize()
+        .context("Reinitialize after recovery failed")?;
 
     run_with_bar("flash", |cb| handler.flash(iface.as_mut(), &firmware, cb))?;
 
-    if args.verify {
-        ensure_capability(&target, "verify")?;
+    if verify {
         let outcome = run_with_bar("verify", |cb| handler.verify(iface.as_mut(), &firmware, cb))?;
         if !outcome.success {
             bail!(
@@ -92,7 +144,7 @@ pub fn run_recover(args: &TargetArgs) -> Result<()> {
     let target = targets::load_target(&args.target)?;
     ensure_capability(&target, "recover")?;
     let handler = platform::handler_for(&target)?;
-    let mut iface = dap::open_interface(&args.probe.to_options())?;
+    let mut iface = dap::open_interface(&args.probe.to_options(), ProbeSelection::RequireExplicit)?;
 
     run_with_bar("recover", |cb| handler.recover(iface.as_mut(), cb))?;
     handler.reset(iface.as_mut())?;
@@ -106,7 +158,7 @@ pub fn run_verify(args: &VerifyArgs) -> Result<()> {
     ensure_capability(&target, "verify")?;
     let firmware = read_firmware(&args.file)?;
     let handler = platform::handler_for(&target)?;
-    let mut iface = dap::open_interface(&args.probe.to_options())?;
+    let mut iface = dap::open_interface(&args.probe.to_options(), ProbeSelection::FirstAvailable)?;
 
     let outcome = run_with_bar("verify", |cb| handler.verify(iface.as_mut(), &firmware, cb))?;
     if !outcome.success {
@@ -123,7 +175,7 @@ pub fn run_verify(args: &VerifyArgs) -> Result<()> {
 pub fn run_reset(args: &TargetArgs) -> Result<()> {
     let target = targets::load_target(&args.target)?;
     let handler = platform::handler_for(&target)?;
-    let mut iface = dap::open_interface(&args.probe.to_options())?;
+    let mut iface = dap::open_interface(&args.probe.to_options(), ProbeSelection::FirstAvailable)?;
     handler.reset(iface.as_mut())?;
     Ok(())
 }
@@ -132,12 +184,14 @@ pub fn run_reset(args: &TargetArgs) -> Result<()> {
 pub fn run_rtt(args: &RttArgs) -> Result<()> {
     let target = targets::load_target(&args.target)?;
     ensure_capability(&target, "rtt")?;
-    let mut iface = dap::open_interface(&args.probe.to_options())?;
+    let mut iface = dap::open_interface(&args.probe.to_options(), ProbeSelection::FirstAvailable)?;
 
     if args.reset {
         let handler = platform::handler_for(&target)?;
         handler.reset(iface.as_mut())?;
-        iface.reinitialize().ok();
+        iface
+            .reinitialize()
+            .context("Reinitialize after RTT reset failed")?;
     }
 
     let mut config = RttConfig::default();
@@ -150,25 +204,32 @@ pub fn run_rtt(args: &RttArgs) -> Result<()> {
         config.scan_range = range;
     }
 
-    let mut mem = iface.memory_interface(&dap_arm::mem_ap())?;
-    let rtt = Rtt::attach(mem.as_mut(), &config)?;
+    let running = Arc::new(AtomicBool::new(true));
+    let handler_running = running.clone();
+    let polling_thread = thread::current();
+    ctrlc::set_handler(move || {
+        handler_running.store(false, Ordering::SeqCst);
+        polling_thread.unpark();
+    })
+    .context("Failed to install RTT Ctrl-C handler")?;
+    let cancelled = || !running.load(Ordering::SeqCst);
+
+    let mut mem = iface.memory()?;
+    let Some(rtt) = Rtt::attach(mem.as_mut(), &config, cancelled)? else {
+        tracing::info!("RTT scan cancelled");
+        return Ok(());
+    };
     let (up, down) = rtt.channel_counts();
     tracing::info!(
         "RTT attached: {up} up channel(s), {down} down channel(s). Press Ctrl-C to exit."
     );
 
-    let running = Arc::new(AtomicBool::new(true));
-    {
-        let running = running.clone();
-        let _ = ctrlc::set_handler(move || running.store(false, Ordering::SeqCst));
-    }
-
     // Read stdin on a background thread and forward to the polling loop.
     // Note: stdin is line-buffered, so input is sent after each newline.
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    {
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(RTT_INPUT_QUEUE_CAPACITY);
+    if down > 0 {
         let running = running.clone();
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             let mut stdin = std::io::stdin().lock();
             let mut buf = [0u8; 256];
             while running.load(Ordering::SeqCst) {
@@ -187,22 +248,30 @@ pub fn run_rtt(args: &RttArgs) -> Result<()> {
 
     let mut stdout = std::io::stdout();
     let poll = Duration::from_millis(args.poll_ms);
-    while running.load(Ordering::SeqCst) {
+    while !cancelled() {
+        let mut more_output = false;
         if up > 0 {
             let data = rtt.read_up(mem.as_mut(), 0)?;
+            more_output = data.len() == MAX_POLL_READ as usize;
             if !data.is_empty() {
                 stdout.write_all(&data)?;
                 stdout.flush()?;
             }
         }
-        if down > 0 {
-            while let Ok(chunk) = rx.try_recv() {
-                if rtt.write_down(mem.as_mut(), 0, &chunk)? == 0 {
-                    tracing::warn!("RTT down-buffer full; input dropped");
-                }
+        for _ in 0..RTT_INPUT_QUEUE_CAPACITY {
+            if cancelled() {
+                break;
+            }
+            let Ok(chunk) = rx.try_recv() else {
+                break;
+            };
+            if rtt.write_down(mem.as_mut(), 0, &chunk)? == 0 {
+                tracing::warn!("RTT down-buffer full; input dropped");
             }
         }
-        std::thread::sleep(poll);
+        if !more_output && !cancelled() {
+            thread::park_timeout(poll);
+        }
     }
 
     tracing::info!("RTT terminal closed");
@@ -230,8 +299,19 @@ fn run_with_bar<T>(
 
 /// Read and parse an Intel HEX firmware file.
 fn read_firmware(path: &Path) -> Result<Firmware> {
-    let content = std::fs::read_to_string(path)
+    let mut content = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_HEX_FILE_SIZE + 1)
+                .read_to_string(&mut content)
+        })
         .with_context(|| format!("Failed to read firmware file {}", path.display()))?;
+    if content.len() as u64 > MAX_HEX_FILE_SIZE {
+        bail!(
+            "Firmware file {} exceeds the {MAX_HEX_FILE_SIZE}-byte limit",
+            path.display()
+        );
+    }
     let firmware = hex::parse_intel_hex(&content)?;
     tracing::info!(
         "Loaded {} bytes from {} (start 0x{:08X})",
@@ -253,4 +333,182 @@ fn ensure_capability(target: &TargetConfig, capability: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dap::arm::TargetMemory;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const TARGET: &str = "nordic/nrf54/nrf54l15";
+
+    #[derive(Default)]
+    struct DebugState {
+        erases: usize,
+        reconnects: usize,
+        writes: Vec<u32>,
+        flushes: usize,
+    }
+
+    struct FakeDebug {
+        state: Rc<RefCell<DebugState>>,
+        fail_reconnect: bool,
+        fail_flush: bool,
+    }
+
+    impl DebugInterface for FakeDebug {
+        fn reinitialize(&mut self) -> Result<()> {
+            let mut state = self.state.borrow_mut();
+            state.reconnects += 1;
+            if self.fail_reconnect && state.reconnects == 2 {
+                bail!("debug port disconnected");
+            }
+            Ok(())
+        }
+
+        fn read_raw_ap(&mut self, ap: u8, reg: u64) -> Result<u32> {
+            assert_eq!(ap, 2);
+            Ok(match reg {
+                0xFC => 0x3288_0000,
+                0x08 | 0x0C => 1,
+                _ => panic!("unexpected AP read at {reg:#x}"),
+            })
+        }
+
+        fn write_raw_ap(&mut self, ap: u8, reg: u64, value: u32) -> Result<()> {
+            assert_eq!(ap, 2);
+            if reg == 0x04 && value == 1 {
+                self.state.borrow_mut().erases += 1;
+            }
+            Ok(())
+        }
+
+        fn memory(&mut self) -> Result<Box<dyn TargetMemory + '_>> {
+            Ok(Box::new(FakeMemory(self)))
+        }
+    }
+
+    struct FakeMemory<'a>(&'a FakeDebug);
+
+    impl TargetMemory for FakeMemory<'_> {
+        fn read_8(&mut self, _: u64, _: &mut [u8]) -> Result<()> {
+            unreachable!()
+        }
+
+        fn write_8(&mut self, _: u64, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+
+        fn read_32(&mut self, addr: u64, _: &mut [u32]) -> Result<()> {
+            assert_eq!(addr, 0);
+            self.0.state.borrow_mut().flushes += 1;
+            if self.0.fail_flush {
+                bail!("debug port disconnected");
+            }
+            Ok(())
+        }
+
+        fn write_32(&mut self, addr: u64, words: &[u32]) -> Result<()> {
+            assert_eq!(addr, 0);
+            self.0.state.borrow_mut().writes.extend_from_slice(words);
+            Ok(())
+        }
+
+        fn read_word_32(&mut self, _: u64) -> Result<u32> {
+            Ok(1)
+        }
+
+        fn write_word_32(&mut self, _: u64, _: u32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn firmware() -> Firmware {
+        hex::parse_intel_hex(":03000000010203F7\n:00000001FF\n").unwrap()
+    }
+
+    #[test]
+    fn invalid_flash_preflight_does_not_open_probe() {
+        let target = targets::load_target(TARGET).unwrap();
+        let open = || panic!("preflight must finish before opening the probe");
+        let malformed = || hex::parse_intel_hex(":00000001FF\n");
+        let err = flash_firmware(&target, false, malformed, open).unwrap_err();
+        assert!(err.to_string().contains("No data"));
+
+        let mut limited = target.clone();
+        limited.capabilities.retain(|cap| cap != "verify");
+        let err = flash_firmware(&limited, true, || Ok(firmware()), open).unwrap_err();
+        assert!(err.to_string().contains("does not support 'verify'"));
+        limited.capabilities.retain(|cap| cap != "recover");
+        let err = flash_firmware(&limited, false, || Ok(firmware()), open).unwrap_err();
+        assert!(err.to_string().contains("does not support 'recover'"));
+
+        let mut bad_controller = target.clone();
+        bad_controller.flash_controller.as_mut().unwrap().registers = None;
+        let err = flash_firmware(&bad_controller, false, || Ok(firmware()), open).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("RRAMC requires a registers definition"));
+
+        let mut unaligned = firmware();
+        unaligned.start_address = 1;
+        let err = flash_firmware(&target, false, || Ok(unaligned), open).unwrap_err();
+        assert!(err.to_string().contains("must be word-aligned"));
+
+        let mut too_small = target;
+        too_small.flash.as_mut().unwrap().size = 3;
+        let err = flash_firmware(&too_small, false, || Ok(firmware()), open).unwrap_err();
+        assert!(err.to_string().contains("Padded firmware range"));
+    }
+
+    fn flash_with_fake(fail_reconnect: bool, fail_flush: bool) -> (Result<()>, DebugState) {
+        let target = targets::load_target(TARGET).unwrap();
+        let state = Rc::new(RefCell::new(DebugState::default()));
+        let result = flash_firmware(
+            &target,
+            false,
+            || Ok(firmware()),
+            || {
+                Ok(Box::new(FakeDebug {
+                    state: state.clone(),
+                    fail_reconnect,
+                    fail_flush,
+                }))
+            },
+        );
+        (result, Rc::try_unwrap(state).ok().unwrap().into_inner())
+    }
+
+    #[test]
+    fn flash_writes_padded_data_and_flushes() {
+        let (result, state) = flash_with_fake(false, false);
+        result.unwrap();
+        assert_eq!(state.erases, 1);
+        assert_eq!(state.writes, [0xFF03_0201]);
+        assert_eq!(state.flushes, 1);
+    }
+
+    #[test]
+    fn flash_stops_before_writing_if_reinitialization_fails() {
+        let (result, state) = flash_with_fake(true, false);
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Reinitialize after recovery failed"));
+        assert_eq!(state.erases, 1);
+        assert!(state.writes.is_empty());
+    }
+
+    #[test]
+    fn flash_fails_if_final_read_back_fails() {
+        let (result, state) = flash_with_fake(false, true);
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Flash flush read-back failed"));
+        assert_eq!(state.writes, [0xFF03_0201]);
+        assert_eq!(state.flushes, 1);
+    }
 }

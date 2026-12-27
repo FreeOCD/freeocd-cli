@@ -12,6 +12,7 @@
 //! every code path yet, so dead-code analysis is relaxed for this data model.
 #![allow(dead_code)]
 
+use anyhow::{ensure, Context};
 use serde::{Deserialize, Deserializer};
 
 /// Top-level target MCU definition.
@@ -57,6 +58,27 @@ impl TargetConfig {
     /// Returns true if the target advertises the given capability.
     pub fn has_capability(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|c| c == capability)
+    }
+
+    pub fn validate_flash_range(&self, start: u64, size: u64) -> anyhow::Result<()> {
+        let flash = self
+            .flash
+            .as_ref()
+            .context("Target has no flash memory range")?;
+        let end = start
+            .checked_add(size)
+            .context("Firmware range overflows")?;
+        let flash_end = flash
+            .address
+            .checked_add(flash.size)
+            .context("Target flash range overflows")?;
+        ensure!(
+            size > 0 && start >= flash.address && end <= flash_end,
+            "Padded firmware range 0x{start:08X}..0x{end:08X} is outside target '{}' flash (0x{:08X}..0x{flash_end:08X})",
+            self.id,
+            flash.address
+        );
+        Ok(())
     }
 }
 

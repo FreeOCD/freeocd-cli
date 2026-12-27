@@ -26,7 +26,7 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// List connected debug probes and available targets.
-    List,
+    List(ListArgs),
     /// Mass-erase, flash firmware, optionally verify, then reset.
     Flash(FlashArgs),
     /// Mass-erase (unlock) the device, then reset.
@@ -39,10 +39,24 @@ pub enum Command {
     Rtt(RttArgs),
 }
 
+#[derive(Args, Debug)]
+pub struct ListArgs {
+    /// Output format.
+    #[arg(long, value_enum, default_value = "text")]
+    pub format: ListFormat,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum ListFormat {
+    Text,
+    Json,
+}
+
 /// Common probe selection options.
 #[derive(Args, Debug, Clone)]
 pub struct ProbeArgs {
-    /// Probe selector "VID:PID" or "VID:PID:Serial" (hex). Defaults to the first probe found.
+    /// Probe selector "VID:PID" or "VID:PID:Serial" (hex).
+    /// Required for flash and recover when multiple probes are connected.
     #[arg(long)]
     pub probe: Option<String>,
 

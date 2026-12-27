@@ -13,8 +13,9 @@
 //! down-buffer (host -> target) writes through probe-rs's MEM-AP memory
 //! interface. RTT uses background memory access, so the target keeps running.
 
-use anyhow::{bail, Result};
-use probe_rs::architecture::arm::memory::ArmMemoryInterface;
+use anyhow::{bail, ensure, Context, Result};
+
+use crate::dap::arm::TargetMemory;
 
 /// RTT control-block scan configuration.
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +46,8 @@ impl Default for RttConfig {
 const RTT_SIGNATURE: &[u8] = b"SEGGER RTT";
 /// Defensive upper bound on the buffer counts read from the control block.
 const MAX_BUFFERS: u32 = 64;
+pub const MAX_POLL_READ: u32 = 4096;
+const ADDRESS_LIMIT: u64 = 1 << 32;
 
 /// A single RTT ring buffer descriptor.
 #[derive(Debug, Clone, Copy)]
@@ -57,6 +60,25 @@ struct RttBuffer {
     size: u32,
 }
 
+impl RttBuffer {
+    fn validate_offsets(&self, write_off: u32, read_off: u32) -> Result<()> {
+        ensure!(
+            self.size >= 2
+                && self.buffer_ptr != 0
+                && u64::from(self.buffer_ptr) + u64::from(self.size) <= ADDRESS_LIMIT,
+            "Invalid RTT ring buffer (address=0x{:08X}, size={})",
+            self.buffer_ptr,
+            self.size
+        );
+        ensure!(
+            write_off < self.size && read_off < self.size,
+            "Invalid RTT ring offsets (write={write_off}, read={read_off}, size={})",
+            self.size
+        );
+        Ok(())
+    }
+}
+
 /// An attached RTT session.
 pub struct Rtt {
     up: Vec<RttBuffer>,
@@ -65,13 +87,29 @@ pub struct Rtt {
 
 impl Rtt {
     /// Scan for and attach to the RTT control block.
-    pub fn attach(mem: &mut dyn ArmMemoryInterface, config: &RttConfig) -> Result<Rtt> {
-        let ctrl_addr = Self::find_control_block(mem, config)?;
+    pub fn attach(
+        mem: &mut dyn TargetMemory,
+        config: &RttConfig,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Rtt>> {
+        let Some(ctrl_addr) = Self::find_control_block(mem, config, &cancelled)? else {
+            return Ok(None);
+        };
+        if cancelled() {
+            return Ok(None);
+        }
         tracing::info!("Found RTT control block at 0x{ctrl_addr:08X}");
 
         // Control block header: char acID[16]; i32 MaxNumUpBuffers; i32 MaxNumDownBuffers.
         let mut header = [0u8; 24];
+        ensure!(
+            ctrl_addr + header.len() as u64 <= ADDRESS_LIMIT,
+            "RTT control block header exceeds the address space"
+        );
         mem.read_8(ctrl_addr, &mut header)?;
+        if cancelled() {
+            return Ok(None);
+        }
         let num_up = u32::from_le_bytes(header[16..20].try_into().unwrap());
         let num_down = u32::from_le_bytes(header[20..24].try_into().unwrap());
 
@@ -84,6 +122,10 @@ impl Rtt {
         // u32 SizeOfBuffer; u32 WrOff; u32 RdOff; u32 Flags.
         let total = (num_up + num_down) as usize;
         let mut descriptors = vec![0u8; total * 24];
+        ensure!(
+            ctrl_addr + 24 + descriptors.len() as u64 <= ADDRESS_LIMIT,
+            "RTT descriptor table exceeds the address space"
+        );
         if total > 0 {
             mem.read_8(ctrl_addr + 24, &mut descriptors)?;
         }
@@ -100,7 +142,7 @@ impl Rtt {
         let up = (0..num_up as usize).map(parse).collect();
         let down = (num_up as usize..total).map(parse).collect();
 
-        Ok(Rtt { up, down })
+        Ok((!cancelled()).then_some(Rtt { up, down }))
     }
 
     /// Number of (up, down) channels.
@@ -108,34 +150,39 @@ impl Rtt {
         (self.up.len(), self.down.len())
     }
 
-    /// Read any pending bytes from an up-buffer (target -> host).
-    pub fn read_up(&self, mem: &mut dyn ArmMemoryInterface, channel: usize) -> Result<Vec<u8>> {
+    /// Read a bounded chunk of pending bytes from an up-buffer (target -> host).
+    pub fn read_up(&self, mem: &mut dyn TargetMemory, channel: usize) -> Result<Vec<u8>> {
         let Some(buf) = self.up.get(channel) else {
             bail!("RTT up-buffer {channel} does not exist");
         };
 
         let write_off = mem.read_word_32(buf.descriptor_addr + 12)?;
         let read_off = mem.read_word_32(buf.descriptor_addr + 16)?;
+        buf.validate_offsets(write_off, read_off)?;
 
-        let buffer_ptr = u64::from(buf.buffer_ptr);
-        let data = if write_off > read_off {
-            let mut out = vec![0u8; (write_off - read_off) as usize];
-            mem.read_8(buffer_ptr + u64::from(read_off), &mut out)?;
-            out
-        } else if write_off < read_off {
-            // Wrapped: read tail then head.
-            let mut tail = vec![0u8; (buf.size - read_off) as usize];
-            mem.read_8(buffer_ptr + u64::from(read_off), &mut tail)?;
-            let mut head = vec![0u8; write_off as usize];
-            mem.read_8(buffer_ptr, &mut head)?;
-            tail.extend_from_slice(&head);
-            tail
+        let pending = if write_off >= read_off {
+            write_off - read_off
         } else {
-            return Ok(Vec::new());
+            (buf.size - read_off) + write_off
         };
-
-        // Advance the read offset to the write offset.
-        mem.write_word_32(buf.descriptor_addr + 16, write_off)?;
+        let count = pending.min(MAX_POLL_READ);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let buffer_ptr = u64::from(buf.buffer_ptr);
+        let tail = count.min(buf.size - read_off);
+        let mut data = vec![0; count as usize];
+        let (first, second) = data.split_at_mut(tail as usize);
+        mem.read_8(buffer_ptr + u64::from(read_off), first)?;
+        if !second.is_empty() {
+            mem.read_8(buffer_ptr, second)?;
+        }
+        let next_read_off = if tail == buf.size - read_off {
+            count - tail
+        } else {
+            read_off + tail
+        };
+        mem.write_word_32(buf.descriptor_addr + 16, next_read_off)?;
         Ok(data)
     }
 
@@ -145,7 +192,7 @@ impl Rtt {
     /// the whole payload right now.
     pub fn write_down(
         &self,
-        mem: &mut dyn ArmMemoryInterface,
+        mem: &mut dyn TargetMemory,
         channel: usize,
         data: &[u8],
     ) -> Result<usize> {
@@ -155,6 +202,7 @@ impl Rtt {
 
         let read_off = mem.read_word_32(buf.descriptor_addr + 16)?;
         let mut write_off = mem.read_word_32(buf.descriptor_addr + 12)?;
+        buf.validate_offsets(write_off, read_off)?;
 
         let available = ring_free_space(buf.size, write_off, read_off);
         if (available as usize) < data.len() {
@@ -174,22 +222,46 @@ impl Rtt {
     }
 
     /// Scan target memory for the RTT control block signature.
-    fn find_control_block(mem: &mut dyn ArmMemoryInterface, config: &RttConfig) -> Result<u64> {
+    fn find_control_block(
+        mem: &mut dyn TargetMemory,
+        config: &RttConfig,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<u64>> {
+        let end = config
+            .scan_start
+            .checked_add(config.scan_range)
+            .context("RTT scan range overflows")?;
+        ensure!(
+            end <= ADDRESS_LIMIT,
+            "RTT scan range exceeds the 32-bit address space"
+        );
+        ensure!(
+            config.scan_block > 0 && config.scan_stride > 0,
+            "Invalid RTT scan window"
+        );
+        let mut block = vec![0; usize::try_from(config.scan_block.min(config.scan_range))?];
         let mut offset = 0u64;
         while offset < config.scan_range {
+            if cancelled() {
+                return Ok(None);
+            }
+            let remaining = config.scan_range - offset;
             let addr = config.scan_start + offset;
-            let mut block = vec![0u8; config.scan_block as usize];
-            match mem.read_8(addr, &mut block) {
+            let window = &mut block[..usize::try_from(remaining.min(config.scan_block))?];
+            match mem.read_8(addr, window) {
                 Ok(()) => {
-                    if let Some(index) = find_subslice(&block, RTT_SIGNATURE) {
-                        return Ok(addr + index as u64);
+                    if let Some(index) = find_subslice(window, RTT_SIGNATURE) {
+                        return Ok(Some(addr + index as u64));
                     }
                 }
                 Err(err) => {
                     tracing::debug!("RTT scan read error at 0x{addr:08X}: {err}");
                 }
             }
-            offset += config.scan_stride;
+            offset += config.scan_stride.min(remaining);
+        }
+        if cancelled() {
+            return Ok(None);
         }
         bail!("RTT control block not found in scan range");
     }
@@ -221,6 +293,118 @@ fn ring_free_space(size: u32, write_off: u32, read_off: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    struct TestMemory {
+        reads: Vec<(u64, usize)>,
+        write_off: u32,
+        read_off: u32,
+    }
+
+    impl TargetMemory for TestMemory {
+        fn read_8(&mut self, addr: u64, bytes: &mut [u8]) -> Result<()> {
+            self.reads.push((addr, bytes.len()));
+            Ok(())
+        }
+
+        fn write_8(&mut self, _: u64, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+
+        fn read_32(&mut self, _: u64, _: &mut [u32]) -> Result<()> {
+            unreachable!()
+        }
+
+        fn write_32(&mut self, _: u64, _: &[u32]) -> Result<()> {
+            unreachable!()
+        }
+
+        fn read_word_32(&mut self, addr: u64) -> Result<u32> {
+            Ok(match addr {
+                12 => self.write_off,
+                16 => self.read_off,
+                _ => unreachable!(),
+            })
+        }
+
+        fn write_word_32(&mut self, addr: u64, value: u32) -> Result<()> {
+            assert_eq!(addr, 16);
+            self.read_off = value;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn scan_clamps_last_window_and_stops_when_cancelled() {
+        let mut mem = TestMemory::default();
+        let config = RttConfig {
+            scan_start: 0x2000_0000,
+            scan_range: 18,
+            scan_block: 16,
+            scan_stride: 8,
+        };
+        let err = Rtt::find_control_block(&mut mem, &config, || false).unwrap_err();
+        assert!(err.to_string().contains("control block not found"));
+        assert_eq!(
+            mem.reads,
+            [(0x2000_0000, 16), (0x2000_0008, 10), (0x2000_0010, 2)]
+        );
+
+        mem.reads.clear();
+        let checks = Cell::new(0);
+        let found = Rtt::find_control_block(&mut mem, &config, || {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        })
+        .unwrap();
+        assert_eq!(found, None);
+        assert_eq!(mem.reads, [(0x2000_0000, 16)]);
+    }
+
+    #[test]
+    fn ring_validates_size_and_offsets_before_transfer() {
+        let mut buf = RttBuffer {
+            descriptor_addr: 0,
+            buffer_ptr: 0x1000,
+            size: 0,
+        };
+        assert!(buf.validate_offsets(0, 0).is_err());
+        buf.size = 16;
+        let rtt = Rtt {
+            up: vec![buf],
+            down: vec![buf],
+        };
+        let mut mem = TestMemory {
+            read_off: 16,
+            ..Default::default()
+        };
+        assert!(rtt.read_up(&mut mem, 0).is_err());
+        assert!(rtt.write_down(&mut mem, 0, b"x").is_err());
+        assert!(mem.reads.is_empty());
+    }
+
+    #[test]
+    fn up_read_handles_empty_and_bounds_wrapped_transfers() {
+        let size = 10_000;
+        let rtt = Rtt {
+            up: vec![RttBuffer {
+                descriptor_addr: 0,
+                buffer_ptr: 0x1000,
+                size,
+            }],
+            down: vec![],
+        };
+        let mut mem = TestMemory::default();
+        assert!(rtt.read_up(&mut mem, 0).unwrap().is_empty());
+        assert!(mem.reads.is_empty());
+        mem.read_off = 9000;
+        mem.write_off = 5000;
+        let data = rtt.read_up(&mut mem, 0).unwrap();
+        assert_eq!(data.len(), MAX_POLL_READ as usize);
+        assert_eq!(mem.reads, [(0x1000 + 9000, 1000), (0x1000, 3096)]);
+        assert_eq!(mem.read_off, 3096);
+    }
 
     /// `find_subslice` locates a present needle and returns `None` when absent.
     #[test]

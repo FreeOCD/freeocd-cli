@@ -6,18 +6,17 @@
 //! Implements CTRL-AP mass-erase recovery, RRAMC/NVMC flash programming,
 //! verification and reset for Nordic nRF series microcontrollers, driven by the
 //! shared target definition JSON. The low-level transfers are performed through
-//! probe-rs's `ArmDebugInterface` (CTRL-AP via `DapAccess`, flash/verify via the
+//! the debug interface (CTRL-AP for recovery, flash/verify via the
 //! MEM-AP `MemoryInterface`).
 
 use std::{thread::sleep, time::Duration};
 
-use anyhow::{anyhow, bail, Context, Result};
-use probe_rs::architecture::arm::ArmDebugInterface;
+use anyhow::{anyhow, bail, ensure, Context, Result};
 
 use super::{PlatformHandler, ProgressFn, VerifyOutcome};
-use crate::dap::arm as dap_arm;
+use crate::dap::arm::{self as dap_arm, DebugInterface};
 use crate::hex::Firmware;
-use crate::targets::definition::{CtrlAp, EraseAllStatus, FlashController, TargetConfig};
+use crate::targets::definition::{CtrlAp, EraseAllStatus, TargetConfig};
 
 // CTRL-AP register offsets (common across the Nordic nRF series).
 const CTRL_AP_RESET: u64 = 0x000;
@@ -58,19 +57,11 @@ impl NordicHandler {
             .ok_or_else(|| anyhow!("target '{}' has no eraseAllStatus definition", self.cfg.id))
     }
 
-    /// Borrow the target's flash controller definition, or error if missing.
-    fn flash_controller(&self) -> Result<&FlashController> {
-        self.cfg
-            .flash_controller
-            .as_ref()
-            .ok_or_else(|| anyhow!("target '{}' has no flashController definition", self.cfg.id))
-    }
-
     /// Trigger ERASEALL and wait for completion. Returns `false` (rather than an
     /// error) on a recoverable failure so the caller can retry.
     fn attempt_erase_all(
         &self,
-        iface: &mut dyn ArmDebugInterface,
+        iface: &mut dyn DebugInterface,
         progress: &mut ProgressFn,
         is_retry: bool,
     ) -> Result<bool> {
@@ -143,7 +134,7 @@ impl NordicHandler {
     }
 
     /// Confirm the device is accessible and unlocked after recovery.
-    fn verify_recovery(&self, iface: &mut dyn ArmDebugInterface) -> Result<()> {
+    fn verify_recovery(&self, iface: &mut dyn DebugInterface) -> Result<()> {
         let ap = self.ctrl_ap()?.num;
         tracing::info!("Verifying device accessibility...");
 
@@ -151,118 +142,132 @@ impl NordicHandler {
             tracing::info!("Post-erase CTRL-AP IDR: 0x{idr:08X}");
         }
 
-        if let Some(protect) = dap_arm::try_read_ap(iface, ap, CTRL_AP_ERASEPROTECTSTATUS) {
-            tracing::info!("ERASEPROTECTSTATUS: {protect}");
-            if protect >= 1 {
-                tracing::info!("Device is unlocked");
-            } else {
-                tracing::warn!("Device may still be locked; retrying...");
-                sleep(Duration::from_millis(500));
-                let _ = iface.reinitialize();
-                sleep(Duration::from_millis(200));
-                match dap_arm::try_read_ap(iface, ap, CTRL_AP_ERASEPROTECTSTATUS) {
-                    Some(v) if v >= 1 => tracing::info!("Device is now unlocked after retry"),
-                    _ => tracing::warn!("Device still appears locked after retry"),
-                }
+        match dap_arm::read_ap(iface, ap, CTRL_AP_ERASEPROTECTSTATUS) {
+            Ok(protect) if protect >= 1 => {
+                tracing::info!("Device is unlocked (ERASEPROTECTSTATUS: {protect})");
+                return Ok(());
             }
+            Ok(protect) => tracing::warn!(
+                "Device may still be locked (ERASEPROTECTSTATUS: {protect}); retrying"
+            ),
+            Err(err) => tracing::warn!("Could not read ERASEPROTECTSTATUS: {err}; retrying"),
         }
+
+        sleep(Duration::from_millis(500));
+        iface
+            .reinitialize()
+            .context("Reconnect before retrying recovery verification failed")?;
+        sleep(Duration::from_millis(200));
+        let protect = dap_arm::read_ap(iface, ap, CTRL_AP_ERASEPROTECTSTATUS)
+            .context("Could not read ERASEPROTECTSTATUS after recovery retry")?;
+        ensure!(
+            protect >= 1,
+            "Device still appears locked after recovery retry (ERASEPROTECTSTATUS: {protect})"
+        );
+        tracing::info!("Device is unlocked (ERASEPROTECTSTATUS: {protect})");
         Ok(())
     }
 
-    /// Enable the flash controller for programming based on its declared type.
-    fn init_flash_controller(&self, iface: &mut dyn ArmDebugInterface) -> Result<()> {
-        let fc = self.flash_controller()?.clone();
-        match fc.kind.as_str() {
-            "rramc" => self.init_rramc(iface, &fc),
-            "nvmc" => self.init_nvmc(iface, &fc),
-            other => {
-                tracing::warn!("Unknown flash controller type: {other}");
-                Ok(())
+    fn flash_registers(&self) -> Result<(&str, u64, u32, u64)> {
+        let fc = self.cfg.flash_controller.as_ref().with_context(|| {
+            format!("target '{}' has no flashController definition", self.cfg.id)
+        })?;
+        let (name, config_offset, enable_value, ready_offset) = match fc.kind.as_str() {
+            "rramc" => {
+                let regs = fc
+                    .registers
+                    .as_ref()
+                    .context("RRAMC requires a registers definition")?;
+                ensure!(
+                    regs.config.enable_value & 1 != 0,
+                    "RRAMC CONFIG enableValue must set WEN"
+                );
+                (
+                    "RRAMC",
+                    regs.config.offset,
+                    regs.config.enable_value,
+                    regs.ready.offset,
+                )
             }
-        }
+            "nvmc" => ("NVMC", 0x504, 1, 0x400),
+            other => bail!("Unknown flash controller type: {other}"),
+        };
+        let config = fc
+            .base
+            .checked_add(config_offset)
+            .context("Flash CONFIG address overflows")?;
+        let ready = fc
+            .base
+            .checked_add(ready_offset)
+            .context("Flash READY address overflows")?;
+        ensure!(
+            [config, ready]
+                .into_iter()
+                .all(|addr| addr.is_multiple_of(4) && addr <= u64::from(u32::MAX)),
+            "{name} CONFIG and READY must be word-aligned 32-bit addresses"
+        );
+        Ok((name, config, enable_value, ready))
     }
 
-    /// Enable RRAMC write mode (nRF54) and wait until it reports ready.
-    fn init_rramc(&self, iface: &mut dyn ArmDebugInterface, fc: &FlashController) -> Result<()> {
-        let regs = fc
-            .registers
-            .as_ref()
-            .ok_or_else(|| anyhow!("RRAMC requires a registers definition"))?;
-        let config_addr = fc.base + regs.config.offset;
-        let config_value = regs.config.enable_value;
-        let ready_addr = fc.base + regs.ready.offset;
+    fn init_flash_controller(&self, iface: &mut dyn DebugInterface) -> Result<()> {
+        let (name, config_addr, config_value, ready_addr) = self.flash_registers()?;
+        tracing::info!("Configuring {name} for flash programming...");
+        let mut mem = iface.memory()?;
 
-        tracing::info!("Configuring RRAMC for flash programming...");
-        let mut mem = iface.memory_interface(&dap_arm::mem_ap())?;
-
-        if let Ok(current) = mem.read_word_32(config_addr) {
-            tracing::info!("Current RRAMC CONFIG: 0x{current:08X}");
+        if name == "RRAMC" {
+            if let Ok(current) = mem.read_word_32(config_addr) {
+                tracing::info!("Current RRAMC CONFIG: 0x{current:08X}");
+            }
         }
         mem.write_word_32(config_addr, config_value)
-            .context("Failed to write RRAMC CONFIG")?;
+            .with_context(|| format!("Failed to write {name} CONFIG"))?;
 
-        match mem.read_word_32(config_addr) {
-            Ok(new) => {
-                tracing::info!("New RRAMC CONFIG: 0x{new:08X}");
-                if new & 0x1 != 1 {
-                    tracing::warn!("RRAMC WEN bit not set");
-                } else {
-                    tracing::info!("RRAMC write mode enabled");
+        if name == "RRAMC" {
+            match mem.read_word_32(config_addr) {
+                Ok(new) => {
+                    tracing::info!("New RRAMC CONFIG: 0x{new:08X}");
+                    if new & 0x1 != 1 {
+                        tracing::warn!("RRAMC WEN bit not set");
+                    }
                 }
+                Err(err) => tracing::warn!("Could not read back RRAMC CONFIG: {err}"),
             }
-            Err(err) => tracing::warn!("Could not read back RRAMC CONFIG: {err}"),
         }
 
-        for retries in 0.. {
-            let ready = mem.read_word_32(ready_addr).unwrap_or(0);
+        for attempt in 0..=100 {
+            let ready = mem
+                .read_word_32(ready_addr)
+                .with_context(|| format!("Failed to read {name} READY at 0x{ready_addr:08X}"))?;
             if ready & 0x1 != 0 {
-                tracing::info!("RRAMC is ready for programming");
-                break;
+                tracing::info!("{name} is ready for programming");
+                return Ok(());
             }
-            if retries >= 100 {
-                tracing::warn!("RRAMC not ready after timeout");
-                break;
+            if attempt < 100 {
+                sleep(Duration::from_millis(10));
             }
-            sleep(Duration::from_millis(10));
         }
-        Ok(())
-    }
-
-    /// Enable NVMC write mode (nRF52) and wait until it reports ready.
-    fn init_nvmc(&self, iface: &mut dyn ArmDebugInterface, fc: &FlashController) -> Result<()> {
-        // NVMC (nRF52): CONFIG at base+0x504 (1 = write enable), READY at base+0x400.
-        const NVMC_CONFIG_OFFSET: u64 = 0x504;
-        const NVMC_READY_OFFSET: u64 = 0x400;
-        const NVMC_CONFIG_WEN: u32 = 1;
-
-        let config_addr = fc.base + NVMC_CONFIG_OFFSET;
-        let ready_addr = fc.base + NVMC_READY_OFFSET;
-
-        tracing::info!("Configuring NVMC for flash programming...");
-        let mut mem = iface.memory_interface(&dap_arm::mem_ap())?;
-        mem.write_word_32(config_addr, NVMC_CONFIG_WEN)
-            .context("Failed to write NVMC CONFIG")?;
-
-        for retries in 0.. {
-            let ready = mem.read_word_32(ready_addr).unwrap_or(0);
-            if ready & 0x1 == 1 {
-                tracing::info!("NVMC write mode enabled");
-                break;
-            }
-            if retries >= 100 {
-                tracing::warn!("NVMC not ready after timeout");
-                break;
-            }
-            sleep(Duration::from_millis(10));
-        }
-        Ok(())
+        bail!("Timed out waiting for {name} READY at 0x{ready_addr:08X}")
     }
 }
 
 impl PlatformHandler for NordicHandler {
+    fn validate_flash(&self, firmware: &Firmware) -> Result<()> {
+        self.ctrl_ap()?;
+        self.erase_status()?;
+        self.flash_registers()?;
+        ensure!(
+            firmware.start_address.is_multiple_of(4),
+            "Firmware start address 0x{:08X} must be word-aligned",
+            firmware.start_address
+        );
+        let padded_size = (firmware.data.len() as u64).div_ceil(4) * 4;
+        self.cfg
+            .validate_flash_range(firmware.start_address, padded_size)
+    }
+
     /// Unlock the device with a CTRL-AP mass erase (with one reinit+retry
     /// fallback), then reset and confirm the device is accessible.
-    fn recover(&self, iface: &mut dyn ArmDebugInterface, progress: &mut ProgressFn) -> Result<()> {
+    fn recover(&self, iface: &mut dyn DebugInterface, progress: &mut ProgressFn) -> Result<()> {
         let ap = self.ctrl_ap()?.num;
         let expected_idr = self.ctrl_ap()?.idr;
 
@@ -305,9 +310,9 @@ impl PlatformHandler for NordicHandler {
         progress(85.0);
 
         tracing::info!("Reconnecting to verify recovery...");
-        if let Err(err) = iface.reinitialize() {
-            tracing::warn!("Reconnect warning: {err}");
-        }
+        iface
+            .reinitialize()
+            .context("Reconnect before recovery verification failed")?;
         sleep(Duration::from_millis(200));
         progress(90.0);
 
@@ -322,7 +327,7 @@ impl PlatformHandler for NordicHandler {
     /// controller's write buffer so the final word is committed.
     fn flash(
         &self,
-        iface: &mut dyn ArmDebugInterface,
+        iface: &mut dyn DebugInterface,
         firmware: &Firmware,
         progress: &mut ProgressFn,
     ) -> Result<()> {
@@ -349,7 +354,7 @@ impl PlatformHandler for NordicHandler {
         let total = words.len();
 
         tracing::info!("Writing {total} words...");
-        let mut mem = iface.memory_interface(&dap_arm::mem_ap())?;
+        let mut mem = iface.memory()?;
         let mut written = 0usize;
         for chunk in words.chunks(WORD_CHUNK) {
             let addr = firmware.start_address + (written as u64) * 4;
@@ -371,9 +376,8 @@ impl PlatformHandler for NordicHandler {
         if flush_words > 0 {
             let tail_addr = firmware.start_address + ((total - flush_words) as u64) * 4;
             let mut scratch = vec![0u32; flush_words];
-            if let Err(err) = mem.read_32(tail_addr, &mut scratch) {
-                tracing::warn!("Flash flush read-back failed at 0x{tail_addr:08X}: {err}");
-            }
+            mem.read_32(tail_addr, &mut scratch)
+                .with_context(|| format!("Flash flush read-back failed at 0x{tail_addr:08X}"))?;
         }
 
         tracing::info!("Firmware write completed!");
@@ -384,7 +388,7 @@ impl PlatformHandler for NordicHandler {
     /// the expected firmware.
     fn verify(
         &self,
-        iface: &mut dyn ArmDebugInterface,
+        iface: &mut dyn DebugInterface,
         firmware: &Firmware,
         progress: &mut ProgressFn,
     ) -> Result<VerifyOutcome> {
@@ -394,7 +398,7 @@ impl PlatformHandler for NordicHandler {
         let total_words = size.div_ceil(4);
         let mut mismatches = 0usize;
 
-        let mut mem = iface.memory_interface(&dap_arm::mem_ap())?;
+        let mut mem = iface.memory()?;
         let mut buf = vec![0u32; WORD_CHUNK];
         let mut word_idx = 0usize;
         while word_idx < total_words {
@@ -444,20 +448,15 @@ impl PlatformHandler for NordicHandler {
         }
     }
 
-    /// Pulse the CTRL-AP RESET register to reset the device (best effort).
-    fn reset(&self, iface: &mut dyn ArmDebugInterface) -> Result<()> {
+    /// Pulse the CTRL-AP RESET register to reset the device.
+    fn reset(&self, iface: &mut dyn DebugInterface) -> Result<()> {
         let ap = self.ctrl_ap()?.num;
         tracing::info!("Resetting device via CTRL-AP...");
 
-        if let Err(err) = dap_arm::write_ap(iface, ap, CTRL_AP_RESET, 2) {
-            tracing::warn!("CTRL-AP reset error: {err}");
-            return Ok(());
-        }
+        dap_arm::write_ap(iface, ap, CTRL_AP_RESET, 2).context("Failed to assert CTRL-AP reset")?;
         sleep(Duration::from_millis(10));
-        if let Err(err) = dap_arm::write_ap(iface, ap, CTRL_AP_RESET, 0) {
-            tracing::warn!("CTRL-AP reset error: {err}");
-            return Ok(());
-        }
+        dap_arm::write_ap(iface, ap, CTRL_AP_RESET, 0)
+            .context("Failed to release CTRL-AP reset")?;
         sleep(Duration::from_millis(100));
         tracing::info!("Device reset completed");
         Ok(())

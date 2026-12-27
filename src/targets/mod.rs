@@ -13,7 +13,7 @@ pub mod probe_filters;
 
 use anyhow::{anyhow, Context, Result};
 use include_dir::{include_dir, Dir};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub use definition::TargetConfig;
 pub use probe_filters::ProbeFilter;
@@ -23,7 +23,7 @@ pub use probe_filters::ProbeFilter;
 static TARGET_ASSETS: Dir<'static> = include_dir!("$OUT_DIR/targets");
 
 /// Short metadata about a target, used by the `list` command.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TargetSummary {
     pub id: String,
     pub name: String,
@@ -64,7 +64,9 @@ pub fn load_index() -> Result<Vec<String>> {
 /// Load a single target definition by id (e.g. `"nordic/nrf54/nrf54l15"`).
 pub fn load_target(id: &str) -> Result<TargetConfig> {
     let path = format!("{id}.json");
-    let raw = read_asset(&path).with_context(|| format!("Unknown target: {id}"))?;
+    let raw = read_asset(&path).with_context(|| {
+        format!("Unknown target: {id}. Run `freeocd list` to see available targets")
+    })?;
     serde_json::from_str(&raw).with_context(|| format!("Failed to parse target definition: {id}"))
 }
 
@@ -110,6 +112,19 @@ mod tests {
     fn embedded_index_lists_nrf54l15() {
         let ids = load_index().expect("index loads");
         assert!(ids.iter().any(|id| id == "nordic/nrf54/nrf54l15"));
+    }
+
+    #[test]
+    fn every_index_entry_has_a_matching_definition() {
+        let index: Index = serde_json::from_str(&read_asset("index.json").unwrap()).unwrap();
+        assert!(!index.targets.is_empty());
+        let mut seen = std::collections::HashSet::new();
+        for id in &index.targets {
+            assert!(!id.is_empty());
+            assert!(seen.insert(id), "duplicate target id: {id}");
+            let target = load_target(id).unwrap_or_else(|err| panic!("{id}: {err:#}"));
+            assert_eq!(&target.id, id);
+        }
     }
 
     /// The nRF54L15 definition parses and exposes its Nordic CTRL-AP block.

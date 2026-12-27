@@ -57,7 +57,7 @@ Check it against the release's `checksums-sha256.txt`, extract it, and run
 
 ## Requirements
 
-- [Rust](https://rustup.rs) 1.87 or newer (2021 edition).
+- [Rust](https://rustup.rs) 1.89 or newer (2021 edition).
 - A CMSIS-DAP debug probe (v1/HID or v2/bulk). Most modern boards such as the
   Seeed XIAO nRF54L15 expose an on-board CMSIS-DAP probe.
 
@@ -90,9 +90,16 @@ embedded at build time, so this single binary is all you need to ship.
 
 ## Usage
 
+Intel HEX files must include an EOF record. Input files are limited to 64 MiB
+and the decoded address span to 16 MiB. For flash, the start address must be
+4-byte aligned and the image, including word padding, must fit in target flash.
+
 ```sh
 # List connected probes and available targets
 freeocd list
+
+# List probes and targets as JSON
+freeocd list --format json
 
 # Flash firmware and verify it (recovers the device first for a clean state)
 freeocd flash --target nordic/nrf54/nrf54l15 --file firmware.hex --verify
@@ -112,7 +119,8 @@ freeocd rtt --target nordic/nrf54/nrf54l15 --reset
 
 ### Selecting a probe
 
-When more than one probe is connected, choose one explicitly:
+`flash` and `recover` require `--probe` when more than one probe is connected.
+Other probe commands default to the first probe:
 
 ```sh
 freeocd flash -t nordic/nrf54/nrf54l15 -f firmware.hex \
@@ -131,10 +139,18 @@ The `rtt` subcommand scans target memory for the SEGGER RTT control block:
 
 Input is line-buffered and forwarded on each newline; press `Ctrl-C` to exit.
 
-### Global options
+### Output and exit codes
 
-`--speed <kHz>` sets the SWD clock, and `-v/--verbose` enables debug-level
-logging (you can also set `RUST_LOG`).
+`list` defaults to text output. With `--format json`, stdout contains a single
+JSON object with `probes` and `targets` arrays. Diagnostic logs and fatal errors
+go to stderr. `-v/--verbose` enables debug logging; `RUST_LOG` controls log
+filtering but does not suppress fatal errors.
+
+Exit status: `0` for success (including help and version), `1` for a runtime
+failure, and `2` for invalid CLI arguments.
+
+`--speed <kHz>` sets the SWD clock on probe commands (`flash`, `recover`,
+`verify`, `reset`, and `rtt`); it is not a global option or a `list` option.
 
 ## Architecture
 
@@ -165,7 +181,7 @@ logging.rs              tracing-subscriber setup
   (`recover`/`flash`/`verify`/`reset`); `nordic.rs` implements it for the Nordic
   CTRL-AP and RRAMC/NVMC flash controllers.
 - **`dap/`** — the only module that knows how a probe is enumerated, selected and
-  opened. Everything above it works against probe-rs's `ArmDebugInterface`, so a
+  opened. Everything above it uses the debug and memory interfaces in `dap/`, so a
   new transport can be added here without touching the upper layers.
 - **`dapjs/rtt.rs`** — SEGGER RTT control-block scanning and up/down buffer I/O,
   ported from the MIT-licensed dapjs RTT example.

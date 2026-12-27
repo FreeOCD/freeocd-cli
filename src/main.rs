@@ -36,7 +36,7 @@ fn main() {
     };
 
     let result = match command {
-        Command::List => ops::run_list(),
+        Command::List(args) => ops::run_list(args),
         Command::Flash(args) => ops::run_flash(args),
         Command::Recover(args) => ops::run_recover(args),
         Command::Verify(args) => ops::run_verify(args),
@@ -45,7 +45,7 @@ fn main() {
     };
 
     if let Err(err) = result {
-        tracing::error!("{err:#}");
+        eprintln!("Error: {err:#}");
         std::process::exit(1);
     }
 }

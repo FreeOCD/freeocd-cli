@@ -2,6 +2,7 @@
 name = "freeocd-cli"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 description = "FreeOCD CLI - flash, recover, verify and RTT-debug ARM Cortex-M microcontrollers via CMSIS-DAP"
 # BSD-3-Clause overall; src/dapjs/rtt.rs is a port of MIT-licensed dapjs code
 # (see src/dapjs/LICENSE), so the combined package license is the conjunction.
