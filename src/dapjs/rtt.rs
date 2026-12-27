@@ -181,13 +181,20 @@ impl Rtt {
         let down = (num_up as usize..total).map(parse).collect();
 
         let rtt = Rtt { up, down };
-        if let Some(buf) = rtt.up.first().filter(|buf| buf.is_configured()) {
-            buf.validate_layout().context("Invalid RTT up channel 0")?;
-        }
-        if let Some(buf) = rtt.down.first().filter(|buf| buf.is_configured()) {
-            buf.validate_layout()
-                .context("Invalid RTT down channel 0")?;
-        }
+        let validate_channel_zero = |index: usize, buf: Option<&RttBuffer>| -> Result<()> {
+            let Some(buf) = buf.filter(|buf| buf.is_configured()) else {
+                return Ok(());
+            };
+            let base = index * 24;
+            let write_off =
+                u32::from_le_bytes(descriptors[base + 12..base + 16].try_into().unwrap());
+            let read_off =
+                u32::from_le_bytes(descriptors[base + 16..base + 20].try_into().unwrap());
+            buf.validate_offsets(write_off, read_off)
+        };
+        validate_channel_zero(0, rtt.up.first()).context("Invalid RTT up channel 0")?;
+        validate_channel_zero(num_up as usize, rtt.down.first())
+            .context("Invalid RTT down channel 0")?;
         let (up_active, down_active) = rtt.channel_zero_availability();
         ensure!(
             up_active || down_active,
@@ -630,6 +637,48 @@ mod tests {
                 (136, 24)
             ]
         );
+    }
+
+    #[test]
+    fn scan_skips_candidates_with_invalid_channel_zero_offsets() {
+        let config = RttConfig {
+            scan_start: 0,
+            scan_range: 128,
+            ..Default::default()
+        };
+        let first_only = RttConfig {
+            scan_range: 72,
+            ..config
+        };
+        for (offset_addr, direction) in [(36, "up"), (40, "up"), (60, "down"), (64, "down")] {
+            let mut mem = TestMemory {
+                contents: vec![0; 160],
+                ..Default::default()
+            };
+            mem.write_8(0, RTT_SIGNATURE).unwrap();
+            mem.write_word_32(16, 1).unwrap();
+            mem.write_word_32(20, 1).unwrap();
+            for (descriptor, ring) in [(24, 136), (48, 144), (104, 152)] {
+                mem.write_word_32(descriptor + 4, ring).unwrap();
+                mem.write_word_32(descriptor + 8, 8).unwrap();
+            }
+            mem.write_word_32(offset_addr, 8).unwrap();
+
+            mem.write_8(80, RTT_SIGNATURE).unwrap();
+            mem.write_word_32(96, 1).unwrap();
+            mem.write_word_32(116, 3).unwrap();
+            mem.write_8(152, b"log").unwrap();
+
+            let err = Rtt::attach(&mut mem, &first_only, || false).err().unwrap();
+            assert!(format!("{err:#}").contains(&format!("Invalid RTT {direction} channel 0")));
+            assert!(err
+                .root_cause()
+                .to_string()
+                .contains("Invalid RTT ring offsets"));
+
+            let rtt = Rtt::attach(&mut mem, &config, || false).unwrap().unwrap();
+            assert_eq!(rtt.read_up(&mut mem, 0).unwrap(), b"log");
+        }
     }
 
     #[test]
