@@ -30,6 +30,12 @@ const ERASE_TIMEOUT: usize = 300;
 // Word chunk size for streaming flash writes / verify reads.
 const WORD_CHUNK: usize = 256;
 
+#[derive(Debug)]
+enum EraseOutcome {
+    Complete,
+    Retry(&'static str),
+}
+
 /// Nordic platform handler.
 pub struct NordicHandler {
     cfg: TargetConfig,
@@ -57,17 +63,25 @@ impl NordicHandler {
             .ok_or_else(|| anyhow!("target '{}' has no eraseAllStatus definition", self.cfg.id))
     }
 
-    /// Trigger ERASEALL and wait for completion. Returns `false` (rather than an
-    /// error) on a recoverable failure so the caller can retry.
     fn attempt_erase_all(
         &self,
         iface: &mut dyn DebugInterface,
         progress: &mut ProgressFn,
         is_retry: bool,
-    ) -> Result<bool> {
-        let ap = self.ctrl_ap()?.num;
-        let status = self.erase_status()?.clone();
+    ) -> Result<EraseOutcome> {
+        let ctrl = self.ctrl_ap()?;
+        let ap = ctrl.num;
+        let status = self.erase_status()?;
         let prefix = if is_retry { "[Retry] " } else { "" };
+
+        let idr = dap_arm::read_ap(iface, ap, CTRL_AP_IDR)
+            .with_context(|| format!("{prefix}Could not read CTRL-AP IDR before mass erase"))?;
+        ensure!(
+            idr == ctrl.idr,
+            "{prefix}Unexpected CTRL-AP IDR 0x{idr:08X} (expected 0x{:08X}); mass erase not attempted",
+            ctrl.idr
+        );
+        tracing::info!("{prefix}CTRL-AP IDR: 0x{idr:08X}");
 
         tracing::info!("{prefix}Resetting ERASEALL task...");
         dap_arm::write_ap(iface, ap, CTRL_AP_ERASEALL, 0)?;
@@ -76,61 +90,48 @@ impl NordicHandler {
         tracing::info!("{prefix}Triggering mass erase (ERASEALL)...");
         dap_arm::write_ap(iface, ap, CTRL_AP_ERASEALL, 1)?;
 
-        // Phase 1: wait for the BUSY state to appear.
-        tracing::info!("{prefix}Waiting for erase to start...");
-        let mut last: Option<u32> = None;
-        for i in 0..ERASE_TIMEOUT {
-            last = dap_arm::try_read_ap(iface, ap, CTRL_AP_ERASEALLSTATUS);
-            match last {
-                Some(v) if v == status.busy => {
+        Self::wait_for_erase(iface, ap, status, progress, prefix, ERASE_TIMEOUT)
+    }
+
+    fn wait_for_erase(
+        iface: &mut dyn DebugInterface,
+        ap: u8,
+        status: &EraseAllStatus,
+        progress: &mut ProgressFn,
+        prefix: &str,
+        poll_limit: usize,
+    ) -> Result<EraseOutcome> {
+        for (phase, base, span) in [("start", 0.0, 30.0), ("complete", 30.0, 50.0)] {
+            tracing::info!("{prefix}Waiting for erase to {phase}...");
+            let mut busy = false;
+            for i in 0..poll_limit {
+                let value = dap_arm::read_ap(iface, ap, CTRL_AP_ERASEALLSTATUS).with_context(|| {
+                    format!("{prefix}Could not read ERASEALLSTATUS while waiting for erase to {phase}")
+                })?;
+                if value == status.ready_to_reset {
+                    tracing::info!("{prefix}Erase completed successfully (READYTORESET)");
+                    return Ok(EraseOutcome::Complete);
+                }
+                if value == status.error {
+                    return Ok(EraseOutcome::Retry("Erase failed with ERROR status"));
+                }
+                if phase == "start" && value == status.busy {
                     tracing::info!("{prefix}Erase in progress (BUSY)...");
+                    busy = true;
                     break;
                 }
-                Some(v) if v == status.error => {
-                    tracing::error!("{prefix}Erase failed with ERROR status");
-                    return Ok(false);
-                }
-                Some(v) if v == status.ready_to_reset => {
-                    tracing::info!("{prefix}Device already erased (READYTORESET)");
-                    return Ok(true);
-                }
-                _ => {
-                    sleep(Duration::from_millis(100));
-                    progress((i as f64 / ERASE_TIMEOUT as f64) * 30.0);
-                }
+                sleep(Duration::from_millis(100));
+                progress(base + (i as f64 / poll_limit as f64) * span);
+            }
+            if !busy {
+                return Ok(EraseOutcome::Retry(if phase == "start" {
+                    "Timeout waiting for erase to start"
+                } else {
+                    "Timeout waiting for erase to complete"
+                }));
             }
         }
-
-        match last {
-            Some(v) if v == status.busy => {}
-            Some(v) if v == status.ready_to_reset => return Ok(true),
-            _ => {
-                tracing::error!("{prefix}Timeout waiting for erase to start");
-                return Ok(false);
-            }
-        }
-
-        // Phase 2: wait for READYTORESET.
-        tracing::info!("{prefix}Waiting for erase to complete...");
-        for i in 0..ERASE_TIMEOUT {
-            match dap_arm::try_read_ap(iface, ap, CTRL_AP_ERASEALLSTATUS) {
-                Some(v) if v == status.ready_to_reset => {
-                    tracing::info!("{prefix}Erase completed successfully (READYTORESET)");
-                    return Ok(true);
-                }
-                Some(v) if v == status.error => {
-                    tracing::error!("{prefix}Erase failed with ERROR status");
-                    return Ok(false);
-                }
-                _ => {
-                    sleep(Duration::from_millis(100));
-                    progress(30.0 + (i as f64 / ERASE_TIMEOUT as f64) * 50.0);
-                }
-            }
-        }
-
-        tracing::error!("{prefix}Timeout waiting for erase to complete");
-        Ok(false)
+        unreachable!("the completion phase returns an outcome")
     }
 
     /// Confirm the device is accessible and unlocked after recovery.
@@ -255,43 +256,30 @@ impl PlatformHandler for NordicHandler {
         self.ctrl_ap()?;
         self.erase_status()?;
         self.flash_registers()?;
-        ensure!(
-            firmware.start_address.is_multiple_of(4),
-            "Firmware start address 0x{:08X} must be word-aligned",
-            firmware.start_address
-        );
-        let padded_size = (firmware.data.len() as u64).div_ceil(4) * 4;
+        self.validate_verify(firmware)
+    }
+
+    fn validate_verify(&self, firmware: &Firmware) -> Result<()> {
         self.cfg
-            .validate_flash_range(firmware.start_address, padded_size)
+            .validate_flash_word_access(firmware.start_address, firmware.data.len())
     }
 
     /// Unlock the device with a CTRL-AP mass erase (with one reinit+retry
     /// fallback), then reset and confirm the device is accessible.
     fn recover(&self, iface: &mut dyn DebugInterface, progress: &mut ProgressFn) -> Result<()> {
         let ap = self.ctrl_ap()?.num;
-        let expected_idr = self.ctrl_ap()?.idr;
 
         tracing::info!("Initializing DAP connection for recovery...");
-        match dap_arm::try_read_ap(iface, ap, CTRL_AP_IDR) {
-            Some(idr) => {
-                tracing::info!("CTRL-AP IDR: 0x{idr:08X}");
-                if idr != expected_idr {
-                    tracing::warn!("Unexpected CTRL-AP IDR (expected 0x{expected_idr:08X})");
-                }
-            }
-            None => tracing::warn!("Could not read CTRL-AP IDR; attempting mass erase anyway"),
-        }
-
-        let mut erased = self.attempt_erase_all(iface, progress, false)?;
-        if !erased {
-            tracing::warn!("Mass erase failed; attempting fallback (reinit + retry)...");
+        if let EraseOutcome::Retry(reason) = self.attempt_erase_all(iface, progress, false)? {
+            tracing::warn!("{reason}; attempting fallback (reinit + retry)...");
             iface
                 .reinitialize()
                 .context("Reinitialize before fallback erase failed")?;
             sleep(Duration::from_millis(200));
-            erased = self.attempt_erase_all(iface, progress, true)?;
-            if !erased {
-                bail!("Both mass erase and fallback erase failed");
+            if let EraseOutcome::Retry(retry_reason) =
+                self.attempt_erase_all(iface, progress, true)?
+            {
+                bail!("Mass erase failed: {reason}; fallback erase failed: {retry_reason}");
             }
         }
 
@@ -361,7 +349,7 @@ impl PlatformHandler for NordicHandler {
             mem.write_32(addr, chunk)
                 .with_context(|| format!("Flash write failed at 0x{addr:08X}"))?;
             written += chunk.len();
-            progress((written as f64 / total as f64) * 100.0);
+            progress((written as f64 / total as f64) * 99.0);
         }
 
         // Flush the flash controller's write buffer. The nRF54L RRAM holds the
@@ -380,6 +368,7 @@ impl PlatformHandler for NordicHandler {
                 .with_context(|| format!("Flash flush read-back failed at 0x{tail_addr:08X}"))?;
         }
 
+        progress(100.0);
         tracing::info!("Firmware write completed!");
         Ok(())
     }
@@ -460,5 +449,67 @@ impl PlatformHandler for NordicHandler {
         sleep(Duration::from_millis(100));
         tracing::info!("Device reset completed");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dap::arm::TargetMemory;
+
+    struct EraseStatusProbe(Option<u32>);
+
+    impl DebugInterface for EraseStatusProbe {
+        fn reinitialize(&mut self) -> Result<()> {
+            unreachable!()
+        }
+
+        fn read_raw_ap(&mut self, ap: u8, reg: u64) -> Result<u32> {
+            assert_eq!((ap, reg), (2, CTRL_AP_ERASEALLSTATUS));
+            self.0.context("debug port disconnected")
+        }
+
+        fn write_raw_ap(&mut self, _: u8, _: u64, _: u32) -> Result<()> {
+            unreachable!()
+        }
+
+        fn memory(&mut self) -> Result<Box<dyn TargetMemory + '_>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn erase_status_read_failure_is_not_a_timeout() {
+        let target = crate::targets::load_target("nordic/nrf54/nrf54l15").unwrap();
+        let status = target.erase_all_status.unwrap();
+        let poll = |value| {
+            NordicHandler::wait_for_erase(
+                &mut EraseStatusProbe(value),
+                2,
+                &status,
+                &mut |_| {},
+                "",
+                1,
+            )
+        };
+
+        let error = poll(None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Could not read ERASEALLSTATUS while waiting for erase to start"
+        );
+        assert_eq!(error.root_cause().to_string(), "debug port disconnected");
+        assert!(matches!(
+            poll(Some(status.ready)).unwrap(),
+            EraseOutcome::Retry("Timeout waiting for erase to start")
+        ));
+        assert!(matches!(
+            poll(Some(status.busy)).unwrap(),
+            EraseOutcome::Retry("Timeout waiting for erase to complete")
+        ));
+        assert!(matches!(
+            poll(Some(status.ready_to_reset)).unwrap(),
+            EraseOutcome::Complete
+        ));
     }
 }

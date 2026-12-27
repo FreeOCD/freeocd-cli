@@ -17,6 +17,8 @@ use probe_rs::probe::{list::Lister, DebugProbeInfo, DebugProbeSelector, WireProt
 
 use arm::{DebugInterface, ProbeInterface};
 
+pub const MAX_SWD_SPEED_KHZ: u32 = u32::MAX / 1_000;
+
 /// Options controlling probe selection and configuration.
 #[derive(Debug, Default, Clone)]
 pub struct ProbeOptions {

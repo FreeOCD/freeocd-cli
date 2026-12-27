@@ -17,7 +17,7 @@ on:
       - "build.rs"
       - "LICENSE"
       - "README.md"
-      - "src/dapjs/LICENSE"
+      - "src/**"
 
 permissions: {}
 

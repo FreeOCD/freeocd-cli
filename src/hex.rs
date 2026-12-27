@@ -24,7 +24,7 @@ pub struct Firmware {
     pub size: u64,
 }
 
-/// Parse an Intel HEX image terminated by EOF. Later data records win on overlap.
+/// Parse an Intel HEX image with only whitespace after EOF. Later data records win on overlap.
 pub fn parse_intel_hex(hex: &str) -> Result<Firmware> {
     let mut min_address: u64 = u64::MAX;
     let mut max_address: u64 = 0;
@@ -57,10 +57,15 @@ pub fn parse_intel_hex(hex: &str) -> Result<Firmware> {
 
 fn visit_data_records(hex: &str, mut visit: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
     let mut extended_address = 0;
-    let mut eof = false;
+    let mut lines = hex.lines();
 
-    for record in ihex::Reader::new(hex) {
-        let record = record.context("Failed to parse Intel HEX record")?;
+    while let Some(line) = lines.next() {
+        if line.is_empty() {
+            continue;
+        }
+        let record = line
+            .parse::<Record>()
+            .context("Failed to parse Intel HEX record")?;
         match record {
             Record::Data { offset, value } if !value.is_empty() => {
                 let start = extended_address + u64::from(offset);
@@ -78,15 +83,20 @@ fn visit_data_records(hex: &str, mut visit: impl FnMut(u64, &[u8]) -> Result<()>
             Record::ExtendedLinearAddress(high) => {
                 extended_address = u64::from(high) << 16;
             }
-            Record::EndOfFile => eof = true,
+            Record::EndOfFile => {
+                ensure!(
+                    lines.all(|line| line.trim().is_empty()),
+                    "Unexpected content after Intel HEX EOF record"
+                );
+                return Ok(());
+            }
             Record::Data { .. }
             | Record::StartSegmentAddress { .. }
             | Record::StartLinearAddress(_) => {}
         }
     }
 
-    ensure!(eof, "Missing Intel HEX EOF record");
-    Ok(())
+    anyhow::bail!("Missing Intel HEX EOF record")
 }
 
 #[cfg(test)]
@@ -132,6 +142,24 @@ mod tests {
         assert!(missing.to_string().contains("Missing Intel HEX EOF"));
         let malformed = parse_intel_hex(":01000000AA56\n:00000001FF\n").unwrap_err();
         assert!(format!("{malformed:#}").contains("invalid checksum"));
+    }
+
+    #[test]
+    fn rejects_non_whitespace_after_eof() {
+        for trailing in ["trailing garbage", ":01000000BB44\n:00000001FF\n"] {
+            let input = format!(":01000000AA55\n:00000001FF\n{trailing}");
+            let error = parse_intel_hex(&input).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Unexpected content after Intel HEX EOF record"
+            );
+        }
+    }
+
+    #[test]
+    fn permits_trailing_blank_lines_after_eof() {
+        let image = parse_intel_hex(":01000000AA55\r\n:00000001FF\r\n\r\n \t\r\n").unwrap();
+        assert_eq!(image.data, [0xAA]);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::dap::ProbeOptions;
+use crate::dap::{ProbeOptions, MAX_SWD_SPEED_KHZ};
 
 /// FreeOCD CLI: flash, recover, verify and RTT-debug ARM Cortex-M MCUs via CMSIS-DAP.
 #[derive(Parser, Debug)]
@@ -61,7 +61,7 @@ pub struct ProbeArgs {
     pub probe: Option<String>,
 
     /// SWD clock speed in kHz.
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_SWD_SPEED_KHZ)))]
     pub speed: Option<u32>,
 }
 
@@ -136,7 +136,7 @@ pub struct RttArgs {
     pub scan_range: Option<u64>,
 
     /// Polling interval in milliseconds.
-    #[arg(long, default_value_t = 100)]
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..))]
     pub poll_ms: u64,
 
     /// Reset the target before attaching RTT.

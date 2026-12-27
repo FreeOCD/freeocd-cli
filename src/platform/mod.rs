@@ -29,6 +29,8 @@ pub struct VerifyOutcome {
 pub trait PlatformHandler {
     fn validate_flash(&self, firmware: &Firmware) -> Result<()>;
 
+    fn validate_verify(&self, firmware: &Firmware) -> Result<()>;
+
     /// Recover (unlock / mass erase) the device into a known, accessible state.
     fn recover(&self, iface: &mut dyn DebugInterface, progress: &mut ProgressFn) -> Result<()>;
 

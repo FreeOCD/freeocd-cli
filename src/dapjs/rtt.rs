@@ -42,6 +42,28 @@ impl Default for RttConfig {
     }
 }
 
+impl RttConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.scan_range > 0,
+            "RTT scan range must be greater than zero"
+        );
+        let end = self
+            .scan_start
+            .checked_add(self.scan_range)
+            .context("RTT scan range overflows")?;
+        ensure!(
+            end <= ADDRESS_LIMIT,
+            "RTT scan range exceeds the 32-bit address space"
+        );
+        ensure!(
+            self.scan_block > 0 && self.scan_stride > 0,
+            "Invalid RTT scan window"
+        );
+        Ok(())
+    }
+}
+
 /// `"SEGGER RTT"` control-block signature.
 const RTT_SIGNATURE: &[u8] = b"SEGGER RTT";
 /// Defensive upper bound on the buffer counts read from the control block.
@@ -227,18 +249,7 @@ impl Rtt {
         config: &RttConfig,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<u64>> {
-        let end = config
-            .scan_start
-            .checked_add(config.scan_range)
-            .context("RTT scan range overflows")?;
-        ensure!(
-            end <= ADDRESS_LIMIT,
-            "RTT scan range exceeds the 32-bit address space"
-        );
-        ensure!(
-            config.scan_block > 0 && config.scan_stride > 0,
-            "Invalid RTT scan window"
-        );
+        config.validate()?;
         let mut block = vec![0; usize::try_from(config.scan_block.min(config.scan_range))?];
         let mut offset = 0u64;
         while offset < config.scan_range {
@@ -294,6 +305,35 @@ fn ring_free_space(size: u32, write_off: u32, read_off: u32) -> u32 {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn scan_config_checks_exclusive_end_of_the_32_bit_address_space() {
+        let mut config = RttConfig {
+            scan_start: u64::from(u32::MAX),
+            scan_range: 1,
+            ..Default::default()
+        };
+        config.validate().unwrap();
+        config.scan_range = 2;
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("32-bit address space"));
+        config.scan_range = 0;
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("greater than zero"));
+        config.scan_start = u64::MAX;
+        config.scan_range = 1;
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("overflows"));
+    }
 
     #[derive(Default)]
     struct TestMemory {
