@@ -8,8 +8,8 @@ A cross-platform command-line debugger for ARM Cortex-M microcontrollers over
 CMSIS-DAP, built on [probe-rs](https://probe.rs). It is a native Rust port of
 [freeocd-web](https://github.com/FreeOCD/freeocd-web) and **reuses the exact same
 target definition JSON files**, which are embedded into the binary at build time
-so the tool is fully self-contained — a single binary with no runtime
-dependencies and no network access.
+so a single binary carries all target definitions and needs no network access
+at runtime. Linux builds are dynamically linked against system libraries.
 
 ## Design Philosophy
 
@@ -90,9 +90,10 @@ embedded at build time, so this single binary is all you need to ship.
 
 ## Usage
 
-Intel HEX files must include an EOF record. Input files are limited to 64 MiB
-and the decoded address span to 16 MiB. For flash, the start address must be
-4-byte aligned and the image, including word padding, must fit in target flash.
+Intel HEX files must include an EOF record, with only whitespace permitted
+after it. Input files are limited to 64 MiB and the decoded address span to
+16 MiB. For `flash` and `verify`, the start address must be 4-byte aligned and
+the accessed range, rounded up to a whole 4-byte word, must fit in target flash.
 
 ```sh
 # List connected probes and available targets
@@ -117,10 +118,15 @@ freeocd reset --target nordic/nrf54/nrf54l15
 freeocd rtt --target nordic/nrf54/nrf54l15 --reset
 ```
 
+Run `freeocd --help` (or `freeocd help <command>`) for all options, and
+`freeocd --version` to print the version.
+
 ### Selecting a probe
 
-`flash` and `recover` require `--probe` when more than one probe is connected.
-Other probe commands default to the first probe:
+`flash`, `recover`, `reset`, and `rtt --reset` require `--probe` when more
+than one probe is connected. `verify` and `rtt` without `--reset` default to
+the first probe. For any command that accepts `--probe`, if multiple probes
+share the same VID:PID, append `:SERIAL` to select one unambiguously:
 
 ```sh
 freeocd flash -t nordic/nrf54/nrf54l15 -f firmware.hex \
@@ -137,7 +143,11 @@ The `rtt` subcommand scans target memory for the SEGGER RTT control block:
 - `--poll-ms <ms>` — polling interval in milliseconds (default `100`)
 - `--reset` — reset the target before attaching so the firmware starts fresh
 
-Input is line-buffered and forwarded on each newline; press `Ctrl-C` to exit.
+The scan range bounds the signature search; reading a candidate header and
+descriptors may extend beyond that range. Input from a terminal normally
+arrives after Enter; a pipe can deliver bytes without a newline. When the down
+buffer fills, input waits for space instead of being dropped. EOF stops input
+but keeps polling target output. Press `Ctrl-C` to exit.
 
 ### Output and exit codes
 
@@ -149,8 +159,10 @@ filtering but does not suppress fatal errors.
 Exit status: `0` for success (including help and version), `1` for a runtime
 failure, and `2` for invalid CLI arguments.
 
-`--speed <kHz>` sets the SWD clock on probe commands (`flash`, `recover`,
-`verify`, `reset`, and `rtt`); it is not a global option or a `list` option.
+`--speed <kHz>` requests an SWD clock from 1 to 4,294,967 kHz on probe commands
+(`flash`, `recover`, `verify`, `reset`, and `rtt`); it is not a global option
+or a `list` option. If the probe cannot apply the requested speed, the CLI logs
+a warning and continues.
 
 ## Architecture
 

@@ -16,7 +16,11 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde::Serialize;
 
 use crate::cli::{FlashArgs, ListArgs, ListFormat, RttArgs, TargetArgs, VerifyArgs};
-use crate::dap::{self, arm::DebugInterface, ProbeSelection};
+use crate::dap::{
+    self,
+    arm::{DebugInterface, TargetMemory},
+    ProbeSelection,
+};
 use crate::dapjs::rtt::{Rtt, RttConfig, MAX_POLL_READ};
 use crate::hex::{self, Firmware};
 use crate::platform;
@@ -24,10 +28,12 @@ use crate::targets::{self, TargetConfig};
 
 const MAX_HEX_FILE_SIZE: u64 = 64 * 1024 * 1024;
 const RTT_INPUT_QUEUE_CAPACITY: usize = 8;
+const RTT_INPUT_CHUNK_SIZE: usize = 256;
 
 /// `list`: show connected probes and available targets.
 pub fn run_list(args: &ListArgs) -> Result<()> {
     let probes = dap::list_probes();
+    let mut stdout = std::io::stdout().lock();
     if matches!(args.format, ListFormat::Json) {
         #[derive(Serialize)]
         struct ListedProbe<'a> {
@@ -47,7 +53,6 @@ pub fn run_list(args: &ListArgs) -> Result<()> {
             })
             .collect();
         let targets = targets::list_targets()?;
-        let mut stdout = std::io::stdout().lock();
         serde_json::to_writer(
             &mut stdout,
             &serde_json::json!({ "probes": probes, "targets": targets }),
@@ -57,9 +62,9 @@ pub fn run_list(args: &ListArgs) -> Result<()> {
     }
 
     let filters = targets::load_probe_filters();
-    println!("Connected probes:");
+    writeln!(&mut stdout, "Connected probes:")?;
     if probes.is_empty() {
-        println!("  (none found)");
+        writeln!(&mut stdout, "  (none found)")?;
     } else {
         for (i, p) in probes.iter().enumerate() {
             let note = filters
@@ -72,18 +77,25 @@ pub fn run_list(args: &ListArgs) -> Result<()> {
                 })
                 .unwrap_or_default();
             let serial = p.serial_number.as_deref().unwrap_or("-");
-            println!(
+            writeln!(
+                &mut stdout,
                 "  {i}: {} ({:04x}:{:04x}) serial={serial}{note}",
                 p.identifier, p.vendor_id, p.product_id
-            );
+            )?;
         }
     }
 
-    println!("\nAvailable targets:");
+    writeln!(&mut stdout, "\nAvailable targets:")?;
     for t in targets::list_targets()? {
-        println!("  {} — {} [{}]", t.id, t.name, t.capabilities.join(", "));
+        writeln!(
+            &mut stdout,
+            "  {} — {} [{}]",
+            t.id,
+            t.name,
+            t.capabilities.join(", ")
+        )?;
         if !t.description.is_empty() {
-            println!("       {}", t.description);
+            writeln!(&mut stdout, "       {}", t.description)?;
         }
     }
     Ok(())
@@ -125,13 +137,7 @@ fn flash_firmware(
     run_with_bar("flash", |cb| handler.flash(iface.as_mut(), &firmware, cb))?;
 
     if verify {
-        let outcome = run_with_bar("verify", |cb| handler.verify(iface.as_mut(), &firmware, cb))?;
-        if !outcome.success {
-            bail!(
-                "Verification failed: {} byte mismatch(es)",
-                outcome.mismatches
-            );
-        }
+        run_with_bar("verify", |cb| handler.verify(iface.as_mut(), &firmware, cb))?;
     }
 
     handler.reset(iface.as_mut())?;
@@ -173,13 +179,7 @@ fn verify_firmware(
     handler.validate_verify(&firmware)?;
     let mut iface = open()?;
 
-    let outcome = run_with_bar("verify", |cb| handler.verify(iface.as_mut(), &firmware, cb))?;
-    if !outcome.success {
-        bail!(
-            "Verification failed: {} byte mismatch(es)",
-            outcome.mismatches
-        );
-    }
+    run_with_bar("verify", |cb| handler.verify(iface.as_mut(), &firmware, cb))?;
     tracing::info!("Verification passed");
     Ok(())
 }
@@ -188,7 +188,7 @@ fn verify_firmware(
 pub fn run_reset(args: &TargetArgs) -> Result<()> {
     let target = targets::load_target(&args.target)?;
     let handler = platform::handler_for(&target)?;
-    let mut iface = dap::open_interface(&args.probe.to_options(), ProbeSelection::FirstAvailable)?;
+    let mut iface = dap::open_interface(&args.probe.to_options(), ProbeSelection::RequireExplicit)?;
     handler.reset(iface.as_mut())?;
     Ok(())
 }
@@ -208,7 +208,12 @@ pub fn run_rtt(args: &RttArgs) -> Result<()> {
     }
     config.validate()?;
 
-    let mut iface = dap::open_interface(&args.probe.to_options(), ProbeSelection::FirstAvailable)?;
+    let selection = if args.reset {
+        ProbeSelection::RequireExplicit
+    } else {
+        ProbeSelection::FirstAvailable
+    };
+    let mut iface = dap::open_interface(&args.probe.to_options(), selection)?;
 
     if args.reset {
         let handler = platform::handler_for(&target)?;
@@ -239,13 +244,12 @@ pub fn run_rtt(args: &RttArgs) -> Result<()> {
     );
 
     // Read stdin on a background thread and forward to the polling loop.
-    // Note: stdin is line-buffered, so input is sent after each newline.
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(RTT_INPUT_QUEUE_CAPACITY);
     if down > 0 {
         let running = running.clone();
         thread::spawn(move || {
             let mut stdin = std::io::stdin().lock();
-            let mut buf = [0u8; 256];
+            let mut buf = [0u8; RTT_INPUT_CHUNK_SIZE];
             while running.load(Ordering::SeqCst) {
                 match stdin.read(&mut buf) {
                     Ok(0) => break,
@@ -262,6 +266,7 @@ pub fn run_rtt(args: &RttArgs) -> Result<()> {
 
     let mut stdout = std::io::stdout();
     let poll = Duration::from_millis(args.poll_ms);
+    let mut pending = PendingRttInput::default();
     while !cancelled() {
         let mut more_output = false;
         if up > 0 {
@@ -272,17 +277,7 @@ pub fn run_rtt(args: &RttArgs) -> Result<()> {
                 stdout.flush()?;
             }
         }
-        for _ in 0..RTT_INPUT_QUEUE_CAPACITY {
-            if cancelled() {
-                break;
-            }
-            let Ok(chunk) = rx.try_recv() else {
-                break;
-            };
-            if rtt.write_down(mem.as_mut(), 0, &chunk)? == 0 {
-                tracing::warn!("RTT down-buffer full; input dropped");
-            }
-        }
+        pending.flush(&rx, &rtt, mem.as_mut(), cancelled)?;
         if !more_output && !cancelled() {
             thread::park_timeout(poll);
         }
@@ -290,6 +285,38 @@ pub fn run_rtt(args: &RttArgs) -> Result<()> {
 
     tracing::info!("RTT terminal closed");
     Ok(())
+}
+
+#[derive(Default)]
+struct PendingRttInput {
+    chunk: Vec<u8>,
+    sent: usize,
+}
+
+impl PendingRttInput {
+    fn flush(
+        &mut self,
+        rx: &mpsc::Receiver<Vec<u8>>,
+        rtt: &Rtt,
+        mem: &mut dyn TargetMemory,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<()> {
+        for _ in 0..RTT_INPUT_QUEUE_CAPACITY {
+            if cancelled() {
+                break;
+            }
+            if self.sent == self.chunk.len() {
+                let Ok(chunk) = rx.try_recv() else { break };
+                self.chunk = chunk;
+                self.sent = 0;
+            }
+            self.sent += rtt.write_down(mem, 0, &self.chunk[self.sent..])?;
+            if self.sent < self.chunk.len() {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Run an operation with a percentage progress bar.
@@ -362,6 +389,83 @@ mod tests {
 
     const TARGET: &str = "nordic/nrf54/nrf54l15";
 
+    struct RttMemory([u8; 128]);
+
+    impl TargetMemory for RttMemory {
+        fn read_8(&mut self, addr: u64, data: &mut [u8]) -> Result<()> {
+            let addr = addr as usize;
+            data.copy_from_slice(&self.0[addr..addr + data.len()]);
+            Ok(())
+        }
+
+        fn write_8(&mut self, addr: u64, data: &[u8]) -> Result<()> {
+            let addr = addr as usize;
+            self.0[addr..addr + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+
+        fn read_32(&mut self, _: u64, _: &mut [u32]) -> Result<()> {
+            unreachable!()
+        }
+
+        fn write_32(&mut self, _: u64, _: &[u32]) -> Result<()> {
+            unreachable!()
+        }
+
+        fn read_word_32(&mut self, addr: u64) -> Result<u32> {
+            let mut bytes = [0; 4];
+            self.read_8(addr, &mut bytes)?;
+            Ok(u32::from_le_bytes(bytes))
+        }
+
+        fn write_word_32(&mut self, addr: u64, word: u32) -> Result<()> {
+            self.write_8(addr, &word.to_le_bytes())
+        }
+    }
+
+    #[test]
+    fn rtt_drains_a_256_byte_stdin_chunk_across_a_16_byte_ring() {
+        let mut mem = RttMemory([0; 128]);
+        mem.0[..10].copy_from_slice(b"SEGGER RTT");
+        mem.write_word_32(20, 1).unwrap();
+        mem.write_word_32(28, 64).unwrap();
+        mem.write_word_32(32, 16).unwrap();
+        let rtt = Rtt::attach(
+            &mut mem,
+            &RttConfig {
+                scan_start: 0,
+                scan_range: 48,
+                ..Default::default()
+            },
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+        let (tx, rx) = mpsc::sync_channel(RTT_INPUT_QUEUE_CAPACITY);
+        let payload: Vec<_> = (0..=255).collect();
+        tx.send(payload.clone()).unwrap();
+        drop(tx);
+        let mut pending = PendingRttInput::default();
+        let mut received = Vec::new();
+        let mut read = 0;
+        for tick in 0..=RTT_INPUT_CHUNK_SIZE.div_ceil(15) {
+            pending.flush(&rx, &rtt, &mut mem, || false).unwrap();
+            let write = mem.read_word_32(36).unwrap();
+            if tick == 0 {
+                assert_eq!(write, 15);
+                pending.flush(&rx, &rtt, &mut mem, || false).unwrap();
+                assert_eq!(mem.read_word_32(36).unwrap(), 15);
+            }
+            while read != write {
+                received.push(mem.0[64 + read as usize]);
+                read = (read + 1) % 16;
+            }
+            mem.write_word_32(40, read).unwrap();
+        }
+        assert_eq!(received, payload);
+        assert_eq!(pending.sent, pending.chunk.len());
+    }
+
     #[derive(Default)]
     struct DebugState {
         erases: usize,
@@ -369,6 +473,8 @@ mod tests {
         reconnects: usize,
         writes: Vec<u32>,
         flushes: usize,
+        wen_missing: bool,
+        fail_config_read: bool,
     }
 
     struct FakeDebug {
@@ -442,7 +548,12 @@ mod tests {
             Ok(())
         }
 
-        fn read_word_32(&mut self, _: u64) -> Result<u32> {
+        fn read_word_32(&mut self, addr: u64) -> Result<u32> {
+            if addr == 0x5004_B500 {
+                let state = self.0.state.borrow();
+                anyhow::ensure!(!state.fail_config_read, "debug port disconnected");
+                return Ok(u32::from(!state.wen_missing));
+            }
             Ok(1)
         }
 
@@ -502,6 +613,38 @@ mod tests {
             });
             assert_eq!(result.is_err(), fail_flush);
             assert_eq!(completed, !fail_flush);
+        }
+    }
+
+    #[test]
+    fn flash_requires_rramc_wen_read_back_before_writing_firmware() {
+        let target = targets::load_target(TARGET).unwrap();
+        let handler = platform::handler_for(&target).unwrap();
+        for (fail_config_read, expected) in [
+            (false, "RRAMC WEN bit not set (CONFIG: 0x00000000)"),
+            (
+                true,
+                "Could not read back RRAMC CONFIG: debug port disconnected",
+            ),
+        ] {
+            let state = Rc::new(RefCell::new(DebugState {
+                wen_missing: true,
+                fail_config_read,
+                ..Default::default()
+            }));
+            let mut probe = FakeDebug {
+                state: state.clone(),
+                idr: None,
+                read_back: 0,
+                fail_reconnect: false,
+                fail_flush: false,
+            };
+            let error = handler
+                .flash(&mut probe, &firmware(), &mut |_| {})
+                .unwrap_err();
+            assert_eq!(format!("{error:#}"), expected);
+            assert!(state.borrow().writes.is_empty());
+            assert_eq!(state.borrow().flushes, 0);
         }
     }
 
@@ -592,7 +735,14 @@ mod tests {
                 );
                 assert_eq!(state.borrow().flushes, 1);
                 if mismatch {
-                    assert!(result.unwrap_err().to_string().contains("1 byte mismatch"));
+                    let err = result.unwrap_err().to_string();
+                    let actual = word.to_le_bytes()[len - 1];
+                    let expected = actual ^ 0xFF;
+                    assert!(err.contains("1 byte mismatch"));
+                    assert!(err.contains(&format!(
+                        "first at 0x{:08X}: expected 0x{expected:02X}, got 0x{actual:02X}",
+                        len - 1
+                    )));
                 } else {
                     result.unwrap();
                 }

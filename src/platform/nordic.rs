@@ -13,7 +13,7 @@ use std::{thread::sleep, time::Duration};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 
-use super::{PlatformHandler, ProgressFn, VerifyOutcome};
+use super::{PlatformHandler, ProgressFn};
 use crate::dap::arm::{self as dap_arm, DebugInterface};
 use crate::hex::Firmware;
 use crate::targets::definition::{CtrlAp, EraseAllStatus, TargetConfig};
@@ -169,6 +169,12 @@ impl NordicHandler {
         Ok(())
     }
 
+    fn pulse_reset(iface: &mut dyn DebugInterface, ap: u8) -> Result<()> {
+        dap_arm::write_ap(iface, ap, CTRL_AP_RESET, 2).context("Failed to assert CTRL-AP reset")?;
+        sleep(Duration::from_millis(10));
+        dap_arm::write_ap(iface, ap, CTRL_AP_RESET, 0).context("Failed to release CTRL-AP reset")
+    }
+
     fn flash_registers(&self) -> Result<(&str, u64, u32, u64)> {
         let fc = self.cfg.flash_controller.as_ref().with_context(|| {
             format!("target '{}' has no flashController definition", self.cfg.id)
@@ -224,15 +230,11 @@ impl NordicHandler {
             .with_context(|| format!("Failed to write {name} CONFIG"))?;
 
         if name == "RRAMC" {
-            match mem.read_word_32(config_addr) {
-                Ok(new) => {
-                    tracing::info!("New RRAMC CONFIG: 0x{new:08X}");
-                    if new & 0x1 != 1 {
-                        tracing::warn!("RRAMC WEN bit not set");
-                    }
-                }
-                Err(err) => tracing::warn!("Could not read back RRAMC CONFIG: {err}"),
-            }
+            let new = mem
+                .read_word_32(config_addr)
+                .context("Could not read back RRAMC CONFIG")?;
+            tracing::info!("New RRAMC CONFIG: 0x{new:08X}");
+            ensure!(new & 1 != 0, "RRAMC WEN bit not set (CONFIG: 0x{new:08X})");
         }
 
         for attempt in 0..=100 {
@@ -288,10 +290,9 @@ impl PlatformHandler for NordicHandler {
         // Reset the device after erase.
         sleep(Duration::from_millis(10));
         tracing::info!("Resetting device...");
-        dap_arm::write_ap(iface, ap, CTRL_AP_RESET, 2)?;
-        sleep(Duration::from_millis(10));
-        dap_arm::write_ap(iface, ap, CTRL_AP_RESET, 0)?;
-        dap_arm::write_ap(iface, ap, CTRL_AP_ERASEALL, 0)?;
+        Self::pulse_reset(iface, ap).context("Could not reset device after erase")?;
+        dap_arm::write_ap(iface, ap, CTRL_AP_ERASEALL, 0)
+            .context("Could not clear ERASEALL after reset")?;
 
         tracing::info!("Waiting for device to stabilize...");
         sleep(Duration::from_millis(500));
@@ -380,12 +381,13 @@ impl PlatformHandler for NordicHandler {
         iface: &mut dyn DebugInterface,
         firmware: &Firmware,
         progress: &mut ProgressFn,
-    ) -> Result<VerifyOutcome> {
+    ) -> Result<()> {
         tracing::info!("Verifying firmware (reading back entire image)...");
 
         let size = firmware.data.len();
         let total_words = size.div_ceil(4);
         let mut mismatches = 0usize;
+        let mut first_mismatch = None;
 
         let mut mem = iface.memory()?;
         let mut buf = vec![0u32; WORD_CHUNK];
@@ -406,12 +408,11 @@ impl PlatformHandler for NordicHandler {
                     let expected = firmware.data[byte_idx];
                     if actual != expected {
                         mismatches += 1;
+                        let addr = firmware.start_address + byte_idx as u64;
+                        first_mismatch.get_or_insert((addr, expected, actual));
                         if mismatches <= 5 {
                             tracing::warn!(
-                                "Verify mismatch at 0x{:08X}: expected 0x{:02X}, got 0x{:02X}",
-                                firmware.start_address + byte_idx as u64,
-                                expected,
-                                actual
+                                "Verify mismatch at 0x{addr:08X}: expected 0x{expected:02X}, got 0x{actual:02X}"
                             );
                         }
                     }
@@ -422,19 +423,13 @@ impl PlatformHandler for NordicHandler {
             progress((word_idx as f64 / total_words as f64) * 100.0);
         }
 
-        if mismatches > 0 {
-            tracing::error!("Verification failed: {mismatches} byte mismatches in {size} bytes");
-            Ok(VerifyOutcome {
-                success: false,
-                mismatches,
-            })
-        } else {
-            tracing::info!("Verification passed: all {size} bytes match");
-            Ok(VerifyOutcome {
-                success: true,
-                mismatches: 0,
-            })
+        if let Some((addr, expected, actual)) = first_mismatch {
+            bail!(
+                "Verification failed: {mismatches} byte mismatch(es); first at 0x{addr:08X}: expected 0x{expected:02X}, got 0x{actual:02X}"
+            );
         }
+        tracing::info!("Verification passed: all {size} bytes match");
+        Ok(())
     }
 
     /// Pulse the CTRL-AP RESET register to reset the device.
@@ -442,10 +437,7 @@ impl PlatformHandler for NordicHandler {
         let ap = self.ctrl_ap()?.num;
         tracing::info!("Resetting device via CTRL-AP...");
 
-        dap_arm::write_ap(iface, ap, CTRL_AP_RESET, 2).context("Failed to assert CTRL-AP reset")?;
-        sleep(Duration::from_millis(10));
-        dap_arm::write_ap(iface, ap, CTRL_AP_RESET, 0)
-            .context("Failed to release CTRL-AP reset")?;
+        Self::pulse_reset(iface, ap)?;
         sleep(Duration::from_millis(100));
         tracing::info!("Device reset completed");
         Ok(())
