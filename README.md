@@ -146,11 +146,12 @@ The `rtt` subcommand scans target memory for the SEGGER RTT control block:
 The scan range bounds the signature search; reading a candidate header and
 descriptors may extend beyond that range. Input from a terminal normally
 arrives after Enter; a pipe can deliver bytes without a newline. When the down
-buffer fills, input waits for space instead of being dropped. EOF stops input
-but keeps polling target output. Press `Ctrl-C` to exit, even if stdout is
-blocked. The read offset is advanced only after a whole chunk is written and
-flushed to stdout. If output fails or is interrupted partway through a chunk,
-the next session may see those bytes again if they are still in the ring.
+buffer fills, input waits for space instead of being dropped. A blocked stdout
+does not stop input to the target. EOF stops input but keeps polling target
+output. Press `Ctrl-C` to exit, even if stdout is blocked. The read offset is
+advanced only after a whole chunk is written and flushed to stdout. If output
+fails or is interrupted partway through a chunk, the next session may see
+those bytes again if they are still in the ring.
 
 ### Output and exit codes
 

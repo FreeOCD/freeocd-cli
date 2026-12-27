@@ -68,7 +68,7 @@ impl RttConfig {
 const RTT_SIGNATURE: &[u8] = b"SEGGER RTT";
 /// Defensive upper bound on the buffer counts read from the control block.
 const MAX_BUFFERS: u32 = 64;
-pub const MAX_POLL_READ: u32 = 4096;
+const MAX_POLL_READ: u32 = 4096;
 const ADDRESS_LIMIT: u64 = 1 << 32;
 
 /// A single RTT ring buffer descriptor.
@@ -80,6 +80,19 @@ struct RttBuffer {
     buffer_ptr: u32,
     /// Ring buffer size in bytes.
     size: u32,
+}
+
+pub struct UpReadAck {
+    addr: u64,
+    next_read_off: u32,
+}
+
+impl UpReadAck {
+    pub fn commit(self, mem: &mut dyn TargetMemory) -> Result<()> {
+        mem.write_word_32(self.addr, self.next_read_off)?;
+        mem.flush()
+            .context("Failed to flush RTT up-buffer read offset")
+    }
 }
 
 impl RttBuffer {
@@ -219,13 +232,12 @@ impl Rtt {
         )
     }
 
-    /// Deliver a bounded up-buffer chunk; a cancelled sink returns false without acknowledging it.
+    /// Read a bounded chunk without advancing the target's read offset.
     pub fn read_up(
         &self,
         mem: &mut dyn TargetMemory,
         channel: usize,
-        deliver: impl FnOnce(Vec<u8>) -> Result<bool>,
-    ) -> Result<usize> {
+    ) -> Result<Option<(Vec<u8>, UpReadAck)>> {
         let Some(buf) = self.up.get(channel) else {
             bail!("RTT up-buffer {channel} does not exist");
         };
@@ -245,7 +257,7 @@ impl Rtt {
         };
         let count = pending.min(MAX_POLL_READ);
         if count == 0 {
-            return Ok(0);
+            return Ok(None);
         }
         let buffer_ptr = u64::from(buf.buffer_ptr);
         let tail = count.min(buf.size - read_off);
@@ -260,13 +272,13 @@ impl Rtt {
         } else {
             read_off + tail
         };
-        if !deliver(data)? {
-            return Ok(0);
-        }
-        mem.write_word_32(buf.descriptor_addr + 16, next_read_off)?;
-        mem.flush()
-            .context("Failed to flush RTT up-buffer read offset")?;
-        Ok(count as usize)
+        Ok(Some((
+            data,
+            UpReadAck {
+                addr: buf.descriptor_addr + 16,
+                next_read_off,
+            },
+        )))
     }
 
     /// Write bytes to a down-buffer (host -> target).
@@ -524,11 +536,10 @@ mod tests {
     }
 
     fn collect_up(rtt: &Rtt, mem: &mut TestMemory) -> Result<Vec<u8>> {
-        let mut data = Vec::new();
-        rtt.read_up(mem, 0, |chunk| {
-            data = chunk;
-            Ok(true)
-        })?;
+        let Some((data, ack)) = rtt.read_up(mem, 0)? else {
+            return Ok(Vec::new());
+        };
+        ack.commit(mem)?;
         Ok(data)
     }
 
@@ -775,7 +786,7 @@ mod tests {
             down: vec![],
         };
         let mut mem = TestMemory::default();
-        assert_eq!(rtt.read_up(&mut mem, 0, |_| unreachable!()).unwrap(), 0);
+        assert!(rtt.read_up(&mut mem, 0).unwrap().is_none());
         assert!(mem.reads.is_empty());
         mem.read_off = 9000;
         mem.write_off = 5000;
