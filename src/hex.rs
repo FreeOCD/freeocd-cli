@@ -7,8 +7,11 @@
 //! start address. Gaps between records are filled with `0xFF` (the erased
 //! flash value).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{ensure, Context, Result};
 use ihex::Record;
+
+const MAX_IMAGE_SPAN: u64 = 16 * 1024 * 1024;
+const ADDRESS_LIMIT: u64 = 1 << 32;
 
 /// A parsed firmware image: a contiguous byte buffer and where it starts.
 #[derive(Debug, Clone)]
@@ -21,23 +24,51 @@ pub struct Firmware {
     pub size: u64,
 }
 
-/// Parse an Intel HEX string into a [`Firmware`] image.
+/// Parse an Intel HEX image terminated by EOF. Later data records win on overlap.
 pub fn parse_intel_hex(hex: &str) -> Result<Firmware> {
-    let mut cells: Vec<(u64, u8)> = Vec::new();
-    let mut extended_address: u64 = 0;
     let mut min_address: u64 = u64::MAX;
     let mut max_address: u64 = 0;
+    visit_data_records(hex, |start, bytes| {
+        min_address = min_address.min(start);
+        max_address = max_address.max(start + bytes.len() as u64);
+        ensure!(
+            max_address - min_address <= MAX_IMAGE_SPAN,
+            "HEX image span exceeds the {MAX_IMAGE_SPAN}-byte limit"
+        );
+        Ok(())
+    })?;
+    ensure!(min_address != u64::MAX, "No data found in HEX file");
+
+    let size = max_address - min_address;
+    let mut data =
+        vec![0xFF; usize::try_from(size).context("HEX image span does not fit in memory")?];
+    visit_data_records(hex, |start, bytes| {
+        let offset = usize::try_from(start - min_address)?;
+        data[offset..offset + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    })?;
+
+    Ok(Firmware {
+        data,
+        start_address: min_address,
+        size,
+    })
+}
+
+fn visit_data_records(hex: &str, mut visit: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
+    let mut extended_address = 0;
+    let mut eof = false;
 
     for record in ihex::Reader::new(hex) {
         let record = record.context("Failed to parse Intel HEX record")?;
         match record {
-            Record::Data { offset, value } => {
-                let full = extended_address + u64::from(offset);
-                for (i, byte) in value.iter().enumerate() {
-                    cells.push((full + i as u64, *byte));
-                }
-                min_address = min_address.min(full);
-                max_address = max_address.max(full + value.len() as u64);
+            Record::Data { offset, value } if !value.is_empty() => {
+                let start = extended_address + u64::from(offset);
+                ensure!(
+                    start + value.len() as u64 <= ADDRESS_LIMIT,
+                    "HEX data exceeds the 32-bit address space"
+                );
+                visit(start, &value)?;
             }
             // Extended Segment Address: segment base, shifted left by 4.
             Record::ExtendedSegmentAddress(segment) => {
@@ -47,28 +78,15 @@ pub fn parse_intel_hex(hex: &str) -> Result<Firmware> {
             Record::ExtendedLinearAddress(high) => {
                 extended_address = u64::from(high) << 16;
             }
-            // Start address records carry no flash data.
-            Record::EndOfFile
+            Record::EndOfFile => eof = true,
+            Record::Data { .. }
             | Record::StartSegmentAddress { .. }
             | Record::StartLinearAddress(_) => {}
         }
     }
 
-    if cells.is_empty() {
-        bail!("No data found in HEX file");
-    }
-
-    let size = max_address - min_address;
-    let mut data = vec![0xFFu8; size as usize];
-    for (address, value) in cells {
-        data[(address - min_address) as usize] = value;
-    }
-
-    Ok(Firmware {
-        data,
-        start_address: min_address,
-        size,
-    })
+    ensure!(eof, "Missing Intel HEX EOF record");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -106,5 +124,38 @@ mod tests {
     #[test]
     fn rejects_empty() {
         assert!(parse_intel_hex(":00000001FF\n").is_err());
+    }
+
+    #[test]
+    fn rejects_missing_eof_and_bad_checksum() {
+        let missing = parse_intel_hex(":01000000AA55\n").unwrap_err();
+        assert!(missing.to_string().contains("Missing Intel HEX EOF"));
+        let malformed = parse_intel_hex(":01000000AA56\n:00000001FF\n").unwrap_err();
+        assert!(format!("{malformed:#}").contains("invalid checksum"));
+    }
+
+    #[test]
+    fn bounds_sparse_image_span() {
+        let error = parse_intel_hex(":01000000AA55\n:020000040100F9\n:01000000AA55\n:00000001FF\n")
+            .unwrap_err();
+        assert!(error.to_string().contains("HEX image span exceeds"));
+    }
+
+    #[test]
+    fn bounds_addresses_to_32_bits() {
+        let image = parse_intel_hex(":02000004FFFFFC\n:01FFFF00AA57\n:00000001FF\n").unwrap();
+        assert_eq!(image.start_address, u64::from(u32::MAX));
+        assert_eq!(image.data, [0xAA]);
+        let error = parse_intel_hex(":02000004FFFFFC\n:02FFFF00AABB9B\n:00000001FF\n").unwrap_err();
+        assert!(error.to_string().contains("32-bit address space"));
+    }
+
+    #[test]
+    fn later_duplicates_win_and_empty_records_do_not_extend_span() {
+        let image = parse_intel_hex(
+            ":01000000AA55\n:01000000BB44\n:02000004FFFFFC\n:0000000000\n:00000001FF\n",
+        )
+        .unwrap();
+        assert_eq!(image.data, [0xBB]);
     }
 }

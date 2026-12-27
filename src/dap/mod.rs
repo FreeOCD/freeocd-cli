@@ -4,16 +4,18 @@
 //! Debug probe access via probe-rs.
 //!
 //! This module is the only place that knows how a probe is enumerated, selected
-//! and opened. Everything above it operates on probe-rs's `ArmDebugInterface`
-//! abstraction, so a future non-USB transport (e.g. a Bluetooth LE CMSIS-DAP
+//! and opened. Everything above it operates on the debug interface abstraction,
+//! so a future non-USB transport (e.g. a Bluetooth LE CMSIS-DAP
 //! probe implemented as a custom `probe_rs::probe::DebugProbe`) can be slotted
 //! in here without changing the platform/flash/RTT layers.
 
 pub mod arm;
 
 use anyhow::{anyhow, bail, Context, Result};
-use probe_rs::architecture::arm::{sequences::DefaultArmSequence, ArmDebugInterface};
+use probe_rs::architecture::arm::sequences::DefaultArmSequence;
 use probe_rs::probe::{list::Lister, DebugProbeInfo, DebugProbeSelector, WireProtocol};
+
+use arm::{DebugInterface, ProbeInterface};
 
 /// Options controlling probe selection and configuration.
 #[derive(Debug, Default, Clone)]
@@ -34,7 +36,7 @@ pub fn list_probes() -> Vec<DebugProbeInfo> {
 /// Uses [`DefaultArmSequence`], which brings up the debug port without needing
 /// a chip-specific target definition. This is sufficient to reach the Nordic
 /// CTRL-AP (for recovery) and the MEM-AP (for flashing / RTT).
-pub fn open_interface(opts: &ProbeOptions) -> Result<Box<dyn ArmDebugInterface>> {
+pub fn open_interface(opts: &ProbeOptions) -> Result<Box<dyn DebugInterface>> {
     let lister = Lister::new();
 
     let selector: DebugProbeSelector = match &opts.selector {
@@ -77,7 +79,7 @@ pub fn open_interface(opts: &ProbeOptions) -> Result<Box<dyn ArmDebugInterface>>
         .try_into_arm_debug_interface(DefaultArmSequence::create())
         .map_err(|(_probe, err)| anyhow!("Failed to initialize ARM debug interface: {err}"))?;
 
-    Ok(interface)
+    Ok(Box::new(ProbeInterface(interface)))
 }
 
 /// Build a probe-rs selector string (`vid:pid` or `vid:pid:serial`, hex) from

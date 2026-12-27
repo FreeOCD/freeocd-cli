@@ -112,6 +112,19 @@ mod tests {
         assert!(ids.iter().any(|id| id == "nordic/nrf54/nrf54l15"));
     }
 
+    #[test]
+    fn every_index_entry_has_a_matching_definition() {
+        let index: Index = serde_json::from_str(&read_asset("index.json").unwrap()).unwrap();
+        assert!(!index.targets.is_empty());
+        let mut seen = std::collections::HashSet::new();
+        for id in &index.targets {
+            assert!(!id.is_empty());
+            assert!(seen.insert(id), "duplicate target id: {id}");
+            let target = load_target(id).unwrap_or_else(|err| panic!("{id}: {err:#}"));
+            assert_eq!(&target.id, id);
+        }
+    }
+
     /// The nRF54L15 definition parses and exposes its Nordic CTRL-AP block.
     #[test]
     fn embedded_target_loads() {

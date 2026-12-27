@@ -90,6 +90,10 @@ embedded at build time, so this single binary is all you need to ship.
 
 ## Usage
 
+Intel HEX files must include an EOF record. Input files are limited to 64 MiB
+and the decoded address span to 16 MiB. For flash, the start address must be
+4-byte aligned and the image, including word padding, must fit in target flash.
+
 ```sh
 # List connected probes and available targets
 freeocd list
@@ -165,7 +169,7 @@ logging.rs              tracing-subscriber setup
   (`recover`/`flash`/`verify`/`reset`); `nordic.rs` implements it for the Nordic
   CTRL-AP and RRAMC/NVMC flash controllers.
 - **`dap/`** — the only module that knows how a probe is enumerated, selected and
-  opened. Everything above it works against probe-rs's `ArmDebugInterface`, so a
+  opened. Everything above it uses the debug and memory interfaces in `dap/`, so a
   new transport can be added here without touching the upper layers.
 - **`dapjs/rtt.rs`** — SEGGER RTT control-block scanning and up/down buffer I/O,
   ported from the MIT-licensed dapjs RTT example.
