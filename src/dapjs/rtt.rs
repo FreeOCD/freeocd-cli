@@ -131,6 +131,10 @@ impl Rtt {
         ctrl_addr: u64,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Option<Self>> {
+        ensure!(
+            ctrl_addr.is_multiple_of(4),
+            "RTT control block address must be 4-byte aligned"
+        );
         // Control block header: char acID[16]; i32 MaxNumUpBuffers; i32 MaxNumDownBuffers.
         let mut header = [0u8; 24];
         ensure!(
@@ -679,6 +683,41 @@ mod tests {
             let rtt = Rtt::attach(&mut mem, &config, || false).unwrap().unwrap();
             assert_eq!(rtt.read_up(&mut mem, 0).unwrap(), b"log");
         }
+    }
+
+    #[test]
+    fn scan_skips_unaligned_control_blocks_but_allows_unaligned_ring_data() {
+        let mut mem = TestMemory {
+            contents: vec![0; 160],
+            ..Default::default()
+        };
+        for (address, ring) in [(3, 120u32), (64, 129)] {
+            mem.write_8(address, RTT_SIGNATURE).unwrap();
+            for (offset, value) in [(16, 1u32), (28, ring), (32, 8), (36, 3)] {
+                mem.write_8(address + offset, &value.to_le_bytes()).unwrap();
+            }
+        }
+        mem.write_8(120, b"old").unwrap();
+        mem.write_8(129, b"log").unwrap();
+        let config = RttConfig {
+            scan_start: 1,
+            scan_range: 112,
+            ..Default::default()
+        };
+        let unaligned_only = RttConfig {
+            scan_range: 63,
+            ..config
+        };
+
+        let err = Rtt::attach(&mut mem, &unaligned_only, || false)
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.root_cause().to_string(),
+            "RTT control block address must be 4-byte aligned"
+        );
+        let rtt = Rtt::attach(&mut mem, &config, || false).unwrap().unwrap();
+        assert_eq!(rtt.read_up(&mut mem, 0).unwrap(), b"log");
     }
 
     #[test]

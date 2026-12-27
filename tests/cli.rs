@@ -50,6 +50,19 @@ fn no_arguments_handles_closed_stdout_like_help() {
 }
 
 #[test]
+fn runtime_error_preserves_exit_code_with_closed_stderr() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_freeocd"))
+        .args(["reset", "--target", "no-such-target"])
+        .env("RUST_LOG", "off")
+        .stderr(writer)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
 fn flash_requires_a_file_argument() {
     let output = freeocd(&["flash", "--target", TARGET]);
     assert_eq!(output.status.code(), Some(2));
