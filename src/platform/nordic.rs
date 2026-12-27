@@ -84,11 +84,19 @@ impl NordicHandler {
         tracing::info!("{prefix}CTRL-AP IDR: 0x{idr:08X}");
 
         tracing::info!("{prefix}Resetting ERASEALL task...");
-        dap_arm::write_ap(iface, ap, CTRL_AP_ERASEALL, 0)?;
+        dap_arm::write_ap(iface, ap, CTRL_AP_ERASEALL, 0)
+            .with_context(|| format!("{prefix}Could not clear ERASEALL before trigger"))?;
+        iface
+            .flush()
+            .with_context(|| format!("{prefix}Failed to flush ERASEALL clear before trigger"))?;
         sleep(Duration::from_millis(10));
 
         tracing::info!("{prefix}Triggering mass erase (ERASEALL)...");
-        dap_arm::write_ap(iface, ap, CTRL_AP_ERASEALL, 1)?;
+        dap_arm::write_ap(iface, ap, CTRL_AP_ERASEALL, 1)
+            .with_context(|| format!("{prefix}Could not trigger ERASEALL"))?;
+        iface
+            .flush()
+            .with_context(|| format!("{prefix}Failed to flush ERASEALL trigger"))?;
 
         Self::wait_for_erase(iface, ap, status, progress, prefix, ERASE_TIMEOUT)
     }
@@ -300,6 +308,9 @@ impl PlatformHandler for NordicHandler {
         Self::pulse_reset(iface, ap).context("Could not reset device after erase")?;
         dap_arm::write_ap(iface, ap, CTRL_AP_ERASEALL, 0)
             .context("Could not clear ERASEALL after reset")?;
+        iface
+            .flush()
+            .context("Failed to flush ERASEALL clear after reset")?;
 
         tracing::info!("Waiting for device to stabilize...");
         sleep(Duration::from_millis(500));
@@ -551,6 +562,123 @@ mod tests {
                 "probe disconnected while sending reset"
             );
             assert_eq!(probe.transfers, both_phases[..transfers]);
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecoveryTransfer {
+        Read(u64),
+        Write(u64, u32),
+        Flush,
+        Reinitialize,
+    }
+
+    struct RecoveryProbe {
+        config: TargetConfig,
+        transfers: Vec<RecoveryTransfer>,
+        fail_at: Option<usize>,
+    }
+
+    impl DebugInterface for RecoveryProbe {
+        fn reinitialize(&mut self) -> Result<()> {
+            self.transfers.push(RecoveryTransfer::Reinitialize);
+            Ok(())
+        }
+
+        fn read_raw_ap(&mut self, ap: u8, reg: u64) -> Result<u32> {
+            let ctrl = self.config.ctrl_ap.as_ref().unwrap();
+            assert_eq!(ap, ctrl.num);
+            self.transfers.push(RecoveryTransfer::Read(reg));
+            Ok(match reg {
+                CTRL_AP_IDR => ctrl.idr,
+                CTRL_AP_ERASEALLSTATUS => {
+                    self.config
+                        .erase_all_status
+                        .as_ref()
+                        .unwrap()
+                        .ready_to_reset
+                }
+                CTRL_AP_ERASEPROTECTSTATUS => 1,
+                _ => unreachable!(),
+            })
+        }
+
+        fn write_raw_ap(&mut self, ap: u8, reg: u64, value: u32) -> Result<()> {
+            assert_eq!(ap, self.config.ctrl_ap.as_ref().unwrap().num);
+            self.transfers.push(RecoveryTransfer::Write(reg, value));
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            self.transfers.push(RecoveryTransfer::Flush);
+            ensure!(
+                Some(self.transfers.len()) != self.fail_at,
+                "probe disconnected while flushing recovery writes"
+            );
+            Ok(())
+        }
+
+        fn memory(&mut self) -> Result<Box<dyn TargetMemory + '_>> {
+            unreachable!()
+        }
+    }
+
+    const RECOVERY_TRANSFERS: [RecoveryTransfer; 15] = {
+        use RecoveryTransfer::{Flush, Read, Reinitialize, Write};
+        [
+            Read(CTRL_AP_IDR),
+            Write(CTRL_AP_ERASEALL, 0),
+            Flush,
+            Write(CTRL_AP_ERASEALL, 1),
+            Flush,
+            Read(CTRL_AP_ERASEALLSTATUS),
+            Write(CTRL_AP_RESET, 2),
+            Flush,
+            Write(CTRL_AP_RESET, 0),
+            Flush,
+            Write(CTRL_AP_ERASEALL, 0),
+            Flush,
+            Reinitialize,
+            Read(CTRL_AP_IDR),
+            Read(CTRL_AP_ERASEPROTECTSTATUS),
+        ]
+    };
+
+    #[test]
+    fn recovery_flushes_each_eraseall_write_before_continuing() {
+        let config = crate::targets::load_target("nordic/nrf54/nrf54l15").unwrap();
+        let handler = NordicHandler::new(config.clone());
+        let mut probe = RecoveryProbe {
+            config,
+            transfers: Vec::new(),
+            fail_at: None,
+        };
+
+        handler.recover(&mut probe, &mut |_| {}).unwrap();
+        assert_eq!(probe.transfers, RECOVERY_TRANSFERS);
+    }
+
+    #[test]
+    fn eraseall_flush_failure_reports_the_phase_and_stops() {
+        let config = crate::targets::load_target("nordic/nrf54/nrf54l15").unwrap();
+        let handler = NordicHandler::new(config.clone());
+        for (fail_at, phase) in [
+            (3, "clear before trigger"),
+            (5, "trigger"),
+            (12, "clear after reset"),
+        ] {
+            let mut probe = RecoveryProbe {
+                config: config.clone(),
+                transfers: Vec::new(),
+                fail_at: Some(fail_at),
+            };
+            let err = handler.recover(&mut probe, &mut |_| {}).unwrap_err();
+            assert_eq!(err.to_string(), format!("Failed to flush ERASEALL {phase}"));
+            assert_eq!(
+                err.root_cause().to_string(),
+                "probe disconnected while flushing recovery writes"
+            );
+            assert_eq!(probe.transfers, RECOVERY_TRANSFERS[..fail_at]);
         }
     }
 

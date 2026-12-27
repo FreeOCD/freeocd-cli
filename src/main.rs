@@ -39,7 +39,7 @@ fn main() {
     };
 
     if let Err(err) = result {
-        eprintln!("Error: {err:#}");
+        let _ = writeln!(std::io::stderr(), "Error: {err:#}");
         std::process::exit(1);
     }
 }
