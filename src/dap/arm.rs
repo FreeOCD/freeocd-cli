@@ -29,6 +29,7 @@ pub trait TargetMemory {
     fn write_32(&mut self, addr: u64, data: &[u32]) -> Result<()>;
     fn read_word_32(&mut self, addr: u64) -> Result<u32>;
     fn write_word_32(&mut self, addr: u64, value: u32) -> Result<()>;
+    fn flush(&mut self) -> Result<()>;
 }
 
 pub(super) struct ProbeInterface(pub Box<dyn ArmDebugInterface>);
@@ -83,6 +84,10 @@ impl TargetMemory for ProbeMemory<'_> {
 
     fn write_word_32(&mut self, addr: u64, value: u32) -> Result<()> {
         Ok(self.0.write_word_32(addr, value)?)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(self.0.flush()?)
     }
 }
 
