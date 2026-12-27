@@ -83,6 +83,10 @@ struct RttBuffer {
 }
 
 impl RttBuffer {
+    fn is_configured(&self) -> bool {
+        self.buffer_ptr != 0 && self.size != 0
+    }
+
     fn validate_layout(&self) -> Result<()> {
         ensure!(
             self.size >= 2
@@ -177,19 +181,31 @@ impl Rtt {
         let down = (num_up as usize..total).map(parse).collect();
 
         let rtt = Rtt { up, down };
-        if let Some(buf) = rtt.up.first() {
+        if let Some(buf) = rtt.up.first().filter(|buf| buf.is_configured()) {
             buf.validate_layout().context("Invalid RTT up channel 0")?;
         }
-        if let Some(buf) = rtt.down.first() {
+        if let Some(buf) = rtt.down.first().filter(|buf| buf.is_configured()) {
             buf.validate_layout()
                 .context("Invalid RTT down channel 0")?;
         }
+        let (up_active, down_active) = rtt.channel_zero_availability();
+        ensure!(
+            up_active || down_active,
+            "RTT control block has no active channel 0"
+        );
         Ok((!cancelled()).then_some(rtt))
     }
 
-    /// Number of (up, down) channels.
+    /// Number of advertised (up, down) descriptor slots, including reserved slots.
     pub fn channel_counts(&self) -> (usize, usize) {
         (self.up.len(), self.down.len())
+    }
+
+    pub fn channel_zero_availability(&self) -> (bool, bool) {
+        (
+            self.up.first().is_some_and(RttBuffer::is_configured),
+            self.down.first().is_some_and(RttBuffer::is_configured),
+        )
     }
 
     /// Read a bounded chunk of pending bytes from an up-buffer (target -> host).
@@ -197,6 +213,10 @@ impl Rtt {
         let Some(buf) = self.up.get(channel) else {
             bail!("RTT up-buffer {channel} does not exist");
         };
+        ensure!(
+            buf.is_configured(),
+            "RTT up-buffer {channel} is not configured"
+        );
 
         let write_off = mem.read_word_32(buf.descriptor_addr + 12)?;
         let read_off = mem.read_word_32(buf.descriptor_addr + 16)?;
@@ -240,6 +260,10 @@ impl Rtt {
         let Some(buf) = self.down.get(channel) else {
             bail!("RTT down-buffer {channel} does not exist");
         };
+        ensure!(
+            buf.is_configured(),
+            "RTT down-buffer {channel} is not configured"
+        );
 
         let read_off = mem.read_word_32(buf.descriptor_addr + 16)?;
         let write_off = mem.read_word_32(buf.descriptor_addr + 12)?;
@@ -416,8 +440,10 @@ mod tests {
             Ok(())
         }
 
-        fn write_8(&mut self, _: u64, _: &[u8]) -> Result<()> {
-            unreachable!()
+        fn write_8(&mut self, addr: u64, bytes: &[u8]) -> Result<()> {
+            let addr = addr as usize;
+            self.contents[addr..addr + bytes.len()].copy_from_slice(bytes);
+            Ok(())
         }
 
         fn read_32(&mut self, _: u64, _: &mut [u32]) -> Result<()> {
@@ -429,6 +455,12 @@ mod tests {
         }
 
         fn read_word_32(&mut self, addr: u64) -> Result<u32> {
+            if !self.contents.is_empty() {
+                let addr = addr as usize;
+                return Ok(u32::from_le_bytes(
+                    self.contents[addr..addr + 4].try_into().unwrap(),
+                ));
+            }
             Ok(match addr {
                 12 => self.write_off,
                 16 => self.read_off,
@@ -437,6 +469,9 @@ mod tests {
         }
 
         fn write_word_32(&mut self, addr: u64, value: u32) -> Result<()> {
+            if !self.contents.is_empty() {
+                return self.write_8(addr, &value.to_le_bytes());
+            }
             assert_eq!(addr, 16);
             self.read_off = value;
             Ok(())
@@ -492,6 +527,58 @@ mod tests {
         assert!(rtt.read_up(&mut mem, 0).is_err());
         assert!(rtt.write_down(&mut mem, 0, b"x").is_err());
         assert!(mem.reads.is_empty());
+    }
+
+    #[test]
+    fn reserved_channel_zero_does_not_disable_the_other_direction() {
+        let config = RttConfig {
+            scan_start: 0,
+            scan_range: 72,
+            ..Default::default()
+        };
+        let mut mem = TestMemory {
+            contents: vec![0; 128],
+            ..Default::default()
+        };
+        mem.contents[..10].copy_from_slice(RTT_SIGNATURE);
+        mem.write_word_32(16, 1).unwrap();
+        mem.write_word_32(20, 1).unwrap();
+
+        mem.write_word_32(28, 96).unwrap();
+        mem.write_word_32(32, 16).unwrap();
+        mem.write_word_32(36, 3).unwrap();
+        mem.write_8(96, b"log").unwrap();
+        let rtt = Rtt::attach(&mut mem, &config, || false).unwrap().unwrap();
+        assert_eq!(rtt.channel_zero_availability(), (true, false));
+        assert_eq!(rtt.read_up(&mut mem, 0).unwrap(), b"log");
+        assert_eq!(mem.read_word_32(40).unwrap(), 3);
+        assert!(rtt
+            .write_down(&mut mem, 0, b"x")
+            .unwrap_err()
+            .to_string()
+            .contains("not configured"));
+
+        mem.write_word_32(28, 0).unwrap();
+        mem.write_word_32(52, 96).unwrap();
+        assert!(format!(
+            "{:#}",
+            Rtt::attach(&mut mem, &config, || false).err().unwrap()
+        )
+        .contains("no active channel 0"));
+
+        mem.write_word_32(56, 16).unwrap();
+        let rtt = Rtt::attach(&mut mem, &config, || false).unwrap().unwrap();
+        assert_eq!(rtt.channel_zero_availability(), (false, true));
+        assert_eq!(rtt.write_down(&mut mem, 0, b"in").unwrap(), 2);
+        assert_eq!(&mem.contents[96..98], b"in");
+
+        mem.write_word_32(28, 96).unwrap();
+        mem.write_word_32(32, 1).unwrap();
+        assert!(format!(
+            "{:#}",
+            Rtt::attach(&mut mem, &config, || false).err().unwrap()
+        )
+        .contains("Invalid RTT up channel 0"));
     }
 
     #[test]

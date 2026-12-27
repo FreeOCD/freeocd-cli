@@ -239,13 +239,12 @@ pub fn run_rtt(args: &RttArgs) -> Result<()> {
         return Ok(());
     };
     let (up, down) = rtt.channel_counts();
-    tracing::info!(
-        "RTT attached: {up} up channel(s), {down} down channel(s). Press Ctrl-C to exit."
-    );
+    tracing::info!("RTT attached: {up} up slot(s), {down} down slot(s). Press Ctrl-C to exit.");
+    let (up_active, down_active) = rtt.channel_zero_availability();
 
     // Read stdin on a background thread and forward to the polling loop.
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(RTT_INPUT_QUEUE_CAPACITY);
-    if down > 0 {
+    if down_active {
         let running = running.clone();
         thread::spawn(move || {
             let mut stdin = std::io::stdin().lock();
@@ -269,7 +268,7 @@ pub fn run_rtt(args: &RttArgs) -> Result<()> {
     let mut pending = PendingRttInput::default();
     while !cancelled() {
         let mut more_output = false;
-        if up > 0 {
+        if up_active {
             let data = rtt.read_up(mem.as_mut(), 0)?;
             more_output = data.len() == MAX_POLL_READ as usize;
             if !data.is_empty() {
@@ -277,7 +276,9 @@ pub fn run_rtt(args: &RttArgs) -> Result<()> {
                 stdout.flush()?;
             }
         }
-        pending.flush(&rx, &rtt, mem.as_mut(), cancelled)?;
+        if down_active {
+            pending.flush(&rx, &rtt, mem.as_mut(), cancelled)?;
+        }
         if !more_output && !cancelled() {
             thread::park_timeout(poll);
         }
